@@ -1,0 +1,495 @@
+package com.example.ui.screens
+
+import android.graphics.drawable.Drawable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.db.AppRuleEntity
+import com.example.data.db.DomainRuleEntity
+import com.example.data.model.AppRuleAction
+import com.example.data.model.ConditionScope
+import com.example.data.model.DomainFilterMode
+import com.example.data.model.DomainListType
+import com.example.ui.AppWithRule
+import com.example.ui.FirewallUiState
+import com.example.ui.components.AppIconImage
+import com.example.ui.components.CompactActionSelector
+import com.example.ui.components.StatusPill
+import com.example.ui.components.actionColor
+import com.example.ui.components.hebrewLabel
+
+private enum class AppFilterTab(val label: String) {
+    ALL("הכל"),
+    BLOCKED("חסומות"),
+    DOMAIN_FILTER("סינון כתובות"),
+    CUSTOM("תנאים מיוחדים")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppsScreen(
+    state: FirewallUiState,
+    getAppIcon: (String) -> Drawable?,
+    onSetAppDefaultAction: (String, AppRuleAction) -> Unit,
+    onUpdateAppRuleFields: (
+        packageName: String,
+        defaultAction: AppRuleAction?,
+        wifiAction: AppRuleAction?,
+        cellularAction: AppRuleAction?,
+        netfreeAction: AppRuleAction?,
+        etrogAction: AppRuleAction?,
+        domainFilterMode: DomainFilterMode?
+    ) -> Unit,
+    onAddAppDomainRule: (String, DomainListType, ConditionScope, String) -> Unit,
+    onDeleteDomainRule: (Long) -> Unit,
+    onToggleShowSystemApps: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedTab by remember { mutableStateOf(AppFilterTab.ALL) }
+    var editingAppPkg by remember { mutableStateOf<String?>(null) }
+
+    val filteredApps = remember(state.apps, searchQuery, selectedTab, state.settings.showSystemApps) {
+        state.apps.filter { item ->
+            if (!state.settings.showSystemApps && item.app.isSystemApp) return@filter false
+            if (searchQuery.isNotBlank()) {
+                val q = searchQuery.trim().lowercase()
+                val matchesText = item.app.label.lowercase().contains(q) ||
+                    item.app.packageName.lowercase().contains(q)
+                if (!matchesText) return@filter false
+            }
+            when (selectedTab) {
+                AppFilterTab.ALL -> true
+                AppFilterTab.BLOCKED -> item.effectiveActionNow == AppRuleAction.BLOCK
+                AppFilterTab.DOMAIN_FILTER -> item.effectiveActionNow == AppRuleAction.DOMAIN_FILTER
+                AppFilterTab.CUSTOM -> {
+                    val r = item.rule
+                    r != null && (
+                        r.wifiAction != AppRuleAction.INHERIT ||
+                            r.cellularAction != AppRuleAction.INHERIT ||
+                            r.netfreeAction != AppRuleAction.INHERIT ||
+                            r.etrogAction != AppRuleAction.INHERIT
+                        )
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 600.dp)
+                .fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("חיפוש אפליקציה...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "נקה חיפוש")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("apps_search_input")
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AppFilterTab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        label = { Text(tab.label) },
+                        modifier = Modifier.testTag("app_filter_chip_${tab.name.lowercase()}")
+                    )
+                }
+                FilterChip(
+                    selected = state.settings.showSystemApps,
+                    onClick = { onToggleShowSystemApps(!state.settings.showSystemApps) },
+                    label = { Text("מערכת") },
+                    modifier = Modifier.testTag("app_filter_chip_system")
+                )
+            }
+
+            if (filteredApps.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "לא נמצאו אפליקציות תואמות",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(filteredApps, key = { it.app.packageName }) { item ->
+                        AppRuleRowCard(
+                            item = item,
+                            icon = getAppIcon(item.app.packageName),
+                            onQuickAction = { action ->
+                                onSetAppDefaultAction(item.app.packageName, action)
+                            },
+                            onOpenDetail = { editingAppPkg = item.app.packageName }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val selectedApp = editingAppPkg?.let { pkg ->
+        state.apps.firstOrNull { it.app.packageName == pkg }
+    }
+    if (selectedApp != null) {
+        val appDomains = state.domainRules.filter { it.packageName == selectedApp.app.packageName }
+        AppRuleDetailSheet(
+            item = selectedApp,
+            icon = getAppIcon(selectedApp.app.packageName),
+            appDomainRules = appDomains,
+            onDismiss = { editingAppPkg = null },
+            onUpdateRule = { def, wifi, cell, nf, et, mode ->
+                onUpdateAppRuleFields(selectedApp.app.packageName, def, wifi, cell, nf, et, mode)
+            },
+            onAddDomain = { pattern, listType, scope ->
+                onAddAppDomainRule(pattern, listType, scope, selectedApp.app.packageName)
+            },
+            onDeleteDomain = onDeleteDomainRule
+        )
+    }
+}
+
+@Composable
+private fun AppRuleRowCard(
+    item: AppWithRule,
+    icon: Drawable?,
+    onQuickAction: (AppRuleAction) -> Unit,
+    onOpenDetail: () -> Unit
+) {
+    val hasOverrides = item.rule?.let {
+        it.wifiAction != AppRuleAction.INHERIT ||
+            it.cellularAction != AppRuleAction.INHERIT ||
+            it.netfreeAction != AppRuleAction.INHERIT ||
+            it.etrogAction != AppRuleAction.INHERIT
+    } == true
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenDetail)
+            .testTag("app_card_${item.app.packageName}")
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AppIconImage(drawable = icon, contentDescription = item.app.label, size = 38.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.app.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = item.app.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                StatusPill(
+                    text = item.effectiveActionNow.hebrewLabel(),
+                    color = actionColor(item.effectiveActionNow)
+                )
+                IconButton(
+                    onClick = onOpenDetail,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "כללים לפי רשת עבור ${item.app.label}",
+                        tint = if (hasOverrides) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            CompactActionSelector(
+                selected = item.rule?.defaultAction ?: item.effectiveActionNow,
+                options = listOf(AppRuleAction.ALLOW, AppRuleAction.DOMAIN_FILTER, AppRuleAction.BLOCK),
+                onSelect = onQuickAction,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppRuleDetailSheet(
+    item: AppWithRule,
+    icon: Drawable?,
+    appDomainRules: List<DomainRuleEntity>,
+    onDismiss: () -> Unit,
+    onUpdateRule: (
+        defaultAction: AppRuleAction?,
+        wifiAction: AppRuleAction?,
+        cellularAction: AppRuleAction?,
+        netfreeAction: AppRuleAction?,
+        etrogAction: AppRuleAction?,
+        domainFilterMode: DomainFilterMode?
+    ) -> Unit,
+    onAddDomain: (String, DomainListType, ConditionScope) -> Unit,
+    onDeleteDomain: (Long) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val rule = item.rule ?: AppRuleEntity(packageName = item.app.packageName)
+    var newDomainText by remember { mutableStateOf("") }
+    var newListType by remember { mutableStateOf(DomainListType.WHITELIST) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AppIconImage(drawable = icon, contentDescription = item.app.label, size = 44.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(item.app.label, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        item.app.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Text(
+                text = "עדיפות הכללים: נטפרי / אתרוג ← Wi-Fi / סלולר ← ברירת מחדל",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+
+            ConditionRow("ברירת מחדל", rule.defaultAction, listOf(AppRuleAction.ALLOW, AppRuleAction.DOMAIN_FILTER, AppRuleAction.BLOCK)) {
+                onUpdateRule(it, null, null, null, null, null)
+            }
+            ConditionRow("בחיבור Wi-Fi", rule.wifiAction, AppRuleAction.entries) {
+                onUpdateRule(null, it, null, null, null, null)
+            }
+            ConditionRow("בחיבור סלולר (SIM)", rule.cellularAction, AppRuleAction.entries) {
+                onUpdateRule(null, null, it, null, null, null)
+            }
+            ConditionRow("ברשת נטפרי (NetFree)", rule.netfreeAction, AppRuleAction.entries) {
+                onUpdateRule(null, null, null, it, null, null)
+            }
+            ConditionRow("ברשת אתרוג (Etrog)", rule.etrogAction, AppRuleAction.entries) {
+                onUpdateRule(null, null, null, null, it, null)
+            }
+
+            HorizontalDivider()
+
+            Text("מצב סינון כתובות לאפליקציה זו:", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DomainFilterMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = rule.domainFilterMode == mode,
+                        onClick = { onUpdateRule(null, null, null, null, null, mode) },
+                        label = {
+                            Text(
+                                when (mode) {
+                                    DomainFilterMode.USE_GLOBAL -> "גלובלי"
+                                    DomainFilterMode.WHITELIST_ONLY -> "לבנה בלבד"
+                                    DomainFilterMode.BLACKLIST_ONLY -> "שחורה בלבד"
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+
+            Text("כתובות ייעודיות לאפליקציה:", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = newDomainText,
+                    onValueChange = { newDomainText = it },
+                    placeholder = { Text("למשל: api.whatsapp.com") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = {
+                        if (newDomainText.isNotBlank()) {
+                            onAddDomain(newDomainText, newListType, ConditionScope.ALWAYS)
+                            newDomainText = ""
+                        }
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "הוסף כתובת לאפליקציה",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = newListType == DomainListType.WHITELIST,
+                    onClick = { newListType = DomainListType.WHITELIST },
+                    label = { Text("רשימה לבנה") }
+                )
+                FilterChip(
+                    selected = newListType == DomainListType.BLACKLIST,
+                    onClick = { newListType = DomainListType.BLACKLIST },
+                    label = { Text("רשימה שחורה") }
+                )
+            }
+
+            appDomainRules.forEach { dr ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(dr.pattern, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (dr.listType == DomainListType.WHITELIST) "רשימה לבנה" else "רשימה שחורה",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (dr.listType == DomainListType.WHITELIST) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    IconButton(
+                        onClick = { onDeleteDomain(dr.id) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = "מחק כתובת", tint = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ConditionRow(
+    title: String,
+    selected: AppRuleAction,
+    options: List<AppRuleAction>,
+    onSelect: (AppRuleAction) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        CompactActionSelector(
+            selected = selected,
+            options = options,
+            onSelect = onSelect,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}

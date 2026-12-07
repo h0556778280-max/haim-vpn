@@ -1,0 +1,52 @@
+package com.example.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface FirewallDao {
+    @Query("SELECT * FROM app_rules ORDER BY packageName ASC")
+    fun observeAllAppRules(): Flow<List<AppRuleEntity>>
+
+    @Query("SELECT * FROM app_rules WHERE packageName = :packageName LIMIT 1")
+    fun observeAppRule(packageName: String): Flow<AppRuleEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAppRule(rule: AppRuleEntity)
+
+    @Query("DELETE FROM app_rules WHERE packageName = :packageName")
+    suspend fun deleteAppRule(packageName: String)
+
+    @Query("SELECT * FROM domain_rules ORDER BY createdAt DESC")
+    fun observeAllDomainRules(): Flow<List<DomainRuleEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDomainRule(rule: DomainRuleEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDomainRules(rules: List<DomainRuleEntity>)
+
+    @Query("UPDATE domain_rules SET enabled = :enabled WHERE id = :id")
+    suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean)
+
+    @Query("DELETE FROM domain_rules WHERE id = :id")
+    suspend fun deleteDomainRule(id: Long)
+
+    @Query("DELETE FROM domain_rules WHERE pattern = :pattern AND listType = :listType AND ((packageName IS NULL AND :packageName IS NULL) OR packageName = :packageName)")
+    suspend fun deleteDomainRuleByPattern(pattern: String, listType: com.example.data.model.DomainListType, packageName: String?)
+
+    @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")
+    fun observeRecentLogs(limit: Int = 250): Flow<List<ConnectionLogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertLogs(logs: List<ConnectionLogEntity>)
+
+    @Query("DELETE FROM connection_logs")
+    suspend fun clearLogs()
+
+    @Query("DELETE FROM connection_logs WHERE id NOT IN (SELECT id FROM connection_logs ORDER BY timestamp DESC LIMIT :keepCount)")
+    suspend fun pruneOldLogs(keepCount: Int = 500)
+}

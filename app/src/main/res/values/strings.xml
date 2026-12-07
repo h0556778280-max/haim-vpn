@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">חומת רשת</string>
+    <string name="vpn_notification_channel_name">שירות חומת אש (VPN)</string>
+    <string name="vpn_notification_channel_desc">התראה קבועה להפעלת סינון הרשת המקומי</string>
+    <string name="vpn_notification_title">חומת רשת פעילה</string>
+    <string name="vpn_notification_stop">עצור VPN</string>
+    <string name="nav_dashboard">ראשי</string>
+    <string name="nav_apps">אפליקציות</string>
+    <string name="nav_domains">כתובות</string>
+    <string name="nav_logs">יומן</string>
+    <string name="vpn_start">הפעל חומת רשת</string>
+    <string name="vpn_stop">השבת VPN</string>
+    <string name="vpn_active">מוגן ומסונן</string>
+    <string name="vpn_inactive">מושבת</string>
+    <string name="probe_now">בדוק רשת</string>
+    <string name="open_vpn_settings">הגדרות VPN תמידי</string>
+    <string name="add_domain">הוסף כתובת</string>
+    <string name="empty_domains">אין כתובות ברשימה זו</string>
+    <string name="empty_logs">עדיין לא נרשמה תעבורה</string>
+    <string name="empty_apps">לא נמצאו אפליקציות תואמות</string>
+</resources>

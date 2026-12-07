@@ -1,0 +1,6 @@
+{
+  "name": "חומת רשת",
+  "description": "חומת אש מקומית מבוססת VPN לסינון אפליקציות וכתובות לפי Wi-Fi, סים, נטפרי ואתרוג",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
