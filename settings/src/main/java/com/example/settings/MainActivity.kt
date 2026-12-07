@@ -225,7 +225,10 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             getAppIcon = viewModel::getAppIcon,
                             onSetAppDefaultAction = viewModel::setAppDefaultAction,
                             onUpdateAppRuleFields = viewModel::updateAppRuleFields,
-                            onAddAppDomainRule = viewModel::addDomainRule,
+                            onAddAppDomainRule = { pattern, listType, scope, matchMode, pkg ->
+                                viewModel.addDomainRule(pattern, listType, scope, matchMode, pkg)
+                            },
+                            onSetDomainRuleMatchMode = viewModel::setDomainRuleMatchMode,
                             onDeleteDomainRule = viewModel::deleteDomainRule,
                             onToggleShowSystemApps = viewModel::setShowSystemApps,
                             onApplyActionToAllSystemApps = viewModel::applyActionToAllSystemApps,
@@ -238,8 +241,8 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onAddDomainRule = viewModel::addDomainRule,
                             onAddDomainsBulk = viewModel::addDomainRulesBulk,
                             onToggleDomainRule = viewModel::setDomainRuleEnabled,
-                            onDeleteDomainRule = viewModel::deleteDomainRule,
-                            onSetDomainMatchMode = viewModel::setDomainMatchMode
+                            onSetDomainRuleMatchMode = viewModel::setDomainRuleMatchMode,
+                            onDeleteDomainRule = viewModel::deleteDomainRule
                         )
                     }
                     composable(ROUTE_LOGS) {

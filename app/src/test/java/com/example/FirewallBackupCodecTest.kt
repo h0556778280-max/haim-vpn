@@ -53,6 +53,7 @@ class FirewallBackupCodecTest {
                 pattern = "h.s",
                 listType = DomainListType.BLACKLIST,
                 scope = ConditionScope.WIFI_ONLY,
+                matchMode = DomainMatchMode.EXACT,
                 packageName = "com.android.chrome",
                 enabled = false,
                 createdAt = 1700000001000L
@@ -62,6 +63,7 @@ class FirewallBackupCodecTest {
                 pattern = "*.gov.il",
                 listType = DomainListType.WHITELIST,
                 scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.FLEXIBLE,
                 packageName = null,
                 enabled = true,
                 createdAt = 1700000002000L
@@ -97,9 +99,11 @@ class FirewallBackupCodecTest {
 
         assertEquals(2, decoded.domainRules.size)
         assertEquals("h.s", decoded.domainRules[0].pattern)
+        assertEquals(DomainMatchMode.EXACT, decoded.domainRules[0].matchMode)
         assertEquals("com.android.chrome", decoded.domainRules[0].packageName)
         assertEquals(false, decoded.domainRules[0].enabled)
         assertEquals("*.gov.il", decoded.domainRules[1].pattern)
+        assertEquals(DomainMatchMode.FLEXIBLE, decoded.domainRules[1].matchMode)
         assertNull(decoded.domainRules[1].packageName)
         assertTrue(decoded.domainRules[1].enabled)
     }

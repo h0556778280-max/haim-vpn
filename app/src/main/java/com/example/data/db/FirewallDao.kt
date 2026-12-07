@@ -45,6 +45,9 @@ interface FirewallDao {
     @Query("UPDATE domain_rules SET enabled = :enabled WHERE id = :id")
     suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean)
 
+    @Query("UPDATE domain_rules SET matchMode = :matchMode WHERE id = :id")
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: com.example.data.model.DomainMatchMode)
+
     @Query("DELETE FROM domain_rules WHERE id = :id")
     suspend fun deleteDomainRule(id: Long)
 

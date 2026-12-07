@@ -60,21 +60,24 @@ import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.DomainRuleEntity
 import com.example.settings.model.InstalledAppInfo
 import com.example.settings.ui.FirewallUiState
+import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
 
 @Composable
 fun DomainsScreen(
     state: FirewallUiState,
-    onAddDomainRule: (String, DomainListType, ConditionScope, String?) -> Unit,
-    onAddDomainsBulk: (String, DomainListType, ConditionScope, String?) -> Unit,
+    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
+    onAddDomainsBulk: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
     onToggleDomainRule: (Long, Boolean) -> Unit,
+    onSetDomainRuleMatchMode: (Long, DomainMatchMode) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
-    onSetDomainMatchMode: (DomainMatchMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var selectedScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
+    var selectedMatchMode by remember { mutableStateOf(DomainMatchMode.FLEXIBLE) }
     var selectedTargetPkg by remember { mutableStateOf<String?>(null) }
     var showAppPicker by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
@@ -150,75 +153,6 @@ fun DomainsScreen(
                 }
             }
 
-            Card(
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val isFlex = state.settings.domainMatchMode == DomainMatchMode.FLEXIBLE
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = { onSetDomainMatchMode(DomainMatchMode.FLEXIBLE) },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (isFlex) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                contentColor = if (isFlex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("domain_match_flexible")
-                        ) {
-                            Text(
-                                text = "סינון דומיין גמיש",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (isFlex) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = { onSetDomainMatchMode(DomainMatchMode.EXACT) },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (!isFlex) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                contentColor = if (!isFlex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("domain_match_exact")
-                        ) {
-                            Text(
-                                text = "סינון דומיין מדויק",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (!isFlex) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (isFlex) {
-                            "מצב גמיש: כלל על H.S כולל אוטומטית גם תתי־דומיינים כמו A.H.S"
-                        } else {
-                            "מצב מדויק: כלל על H.S חל על H.S בלבד ואינו כולל את A.H.S"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
             OutlinedButton(
                 onClick = { showAppPicker = true },
                 shape = RoundedCornerShape(12.dp),
@@ -254,7 +188,13 @@ fun DomainsScreen(
                 IconButton(
                     onClick = {
                         if (domainInput.isNotBlank()) {
-                            onAddDomainRule(domainInput, selectedListType, selectedScope, selectedTargetPkg)
+                            onAddDomainRule(
+                                domainInput,
+                                selectedListType,
+                                selectedScope,
+                                selectedMatchMode,
+                                selectedTargetPkg
+                            )
                             domainInput = ""
                         }
                     },
@@ -284,6 +224,20 @@ fun DomainsScreen(
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                DomainMatchModeToggle(
+                    selected = selectedMatchMode,
+                    onSelect = { selectedMatchMode = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagPrefix = "new_domain_match_mode"
+                )
+                Text(
+                    text = selectedMatchMode.hebrewDescription(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Row(
@@ -345,6 +299,7 @@ fun DomainsScreen(
                             rule = rule,
                             appLabel = appLabel,
                             onToggle = { enabled -> onToggleDomainRule(rule.id, enabled) },
+                            onChangeMatchMode = { mode -> onSetDomainRuleMatchMode(rule.id, mode) },
                             onDelete = { onDeleteDomainRule(rule.id) }
                         )
                     }
@@ -357,10 +312,11 @@ fun DomainsScreen(
         BulkDomainDialog(
             listType = selectedListType,
             scope = selectedScope,
+            initialMatchMode = selectedMatchMode,
             targetLabel = selectedTargetLabel,
             onDismiss = { showBulkDialog = false },
-            onConfirm = { text ->
-                onAddDomainsBulk(text, selectedListType, selectedScope, selectedTargetPkg)
+            onConfirm = { text, mode ->
+                onAddDomainsBulk(text, selectedListType, selectedScope, mode, selectedTargetPkg)
                 showBulkDialog = false
             }
         )
@@ -384,6 +340,7 @@ private fun DomainRuleCard(
     rule: DomainRuleEntity,
     appLabel: String?,
     onToggle: (Boolean) -> Unit,
+    onChangeMatchMode: (DomainMatchMode) -> Unit,
     onDelete: () -> Unit
 ) {
     val accent = if (rule.listType == DomainListType.WHITELIST) {
@@ -397,48 +354,59 @@ private fun DomainRuleCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = rule.pattern,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StatusPill(text = rule.scope.hebrewLabel(), color = accent)
-                    if (appLabel != null) {
-                        StatusPill(text = appLabel, color = MaterialTheme.colorScheme.secondary)
-                    } else {
-                        StatusPill(text = "גלובלי", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = rule.pattern,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusPill(text = rule.scope.hebrewLabel(), color = accent)
+                        if (appLabel != null) {
+                            StatusPill(text = appLabel, color = MaterialTheme.colorScheme.secondary)
+                        } else {
+                            StatusPill(text = "גלובלי", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
-            }
-            Switch(
-                checked = rule.enabled,
-                onCheckedChange = onToggle
-            )
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "מחק ${rule.pattern}",
-                    tint = MaterialTheme.colorScheme.error
+                Switch(
+                    checked = rule.enabled,
+                    onCheckedChange = onToggle
                 )
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "מחק ${rule.pattern}",
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
             }
+            DomainMatchModeToggle(
+                selected = rule.matchMode,
+                onSelect = onChangeMatchMode,
+                modifier = Modifier.fillMaxWidth(),
+                testTagPrefix = "rule_match_mode_${rule.id}"
+            )
         }
     }
 }
@@ -532,11 +500,13 @@ private fun AppTargetPickerDialog(
 private fun BulkDomainDialog(
     listType: DomainListType,
     scope: ConditionScope,
+    initialMatchMode: DomainMatchMode,
     targetLabel: String,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
+    onConfirm: (String, DomainMatchMode) -> Unit
 ) {
     var bulkText by remember { mutableStateOf("") }
+    var bulkMatchMode by remember(initialMatchMode) { mutableStateOf(initialMatchMode) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -550,6 +520,17 @@ private fun BulkDomainDialog(
                     "שיוך: $targetLabel · תנאי: ${scope.hebrewLabel()}",
                     style = MaterialTheme.typography.bodySmall
                 )
+                DomainMatchModeToggle(
+                    selected = bulkMatchMode,
+                    onSelect = { bulkMatchMode = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagPrefix = "bulk_match_mode"
+                )
+                Text(
+                    text = bulkMatchMode.hebrewDescription(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 OutlinedTextField(
                     value = bulkText,
                     onValueChange = { bulkText = it },
@@ -562,7 +543,7 @@ private fun BulkDomainDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(bulkText) },
+                onClick = { onConfirm(bulkText, bulkMatchMode) },
                 enabled = bulkText.isNotBlank()
             ) {
                 Text("ייבא")

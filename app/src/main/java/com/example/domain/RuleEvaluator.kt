@@ -191,9 +191,8 @@ class RuleEvaluator(private val ownPackageName: String) {
                     scopeMatches(it.scope, networkContext)
                 }
 
-                val matchMode = snap.settings.domainMatchMode
                 val matchedBlacklist = allApplicable.firstOrNull {
-                    it.listType == DomainListType.BLACKLIST && domainMatches(normalizedDomain, it.pattern, matchMode)
+                    it.listType == DomainListType.BLACKLIST && domainMatches(normalizedDomain, it.pattern, it.matchMode)
                 }
                 if (matchedBlacklist != null) {
                     return EvaluationResult(
@@ -205,7 +204,7 @@ class RuleEvaluator(private val ownPackageName: String) {
 
                 if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
                     val matchedWhitelist = allApplicable.firstOrNull {
-                        it.listType == DomainListType.WHITELIST && domainMatches(normalizedDomain, it.pattern, matchMode)
+                        it.listType == DomainListType.WHITELIST && domainMatches(normalizedDomain, it.pattern, it.matchMode)
                     }
                     return if (matchedWhitelist != null) {
                         EvaluationResult(

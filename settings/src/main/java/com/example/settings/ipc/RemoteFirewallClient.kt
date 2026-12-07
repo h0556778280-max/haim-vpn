@@ -316,6 +316,7 @@ class RemoteFirewallClient(private val context: Context) {
                         pattern = c.getString(idxPat),
                         listType = parseEnum(c.getString(idxType), DomainListType.BLACKLIST),
                         scope = parseEnum(c.getString(idxScope), ConditionScope.ALWAYS),
+                        matchMode = parseEnum(c.getStringSafe("match_mode"), DomainMatchMode.FLEXIBLE),
                         packageName = c.getString(idxPkg),
                         enabled = c.getInt(idxEn) == 1,
                         createdAt = c.getLong(idxCreated)
@@ -543,12 +544,14 @@ class RemoteFirewallClient(private val context: Context) {
         pattern: String,
         listType: DomainListType,
         scope: ConditionScope,
+        matchMode: DomainMatchMode,
         packageName: String?
     ) {
         callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULE, Bundle().apply {
             putString(FirewallIpcContract.KEY_PATTERN, pattern)
             putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
             putString(FirewallIpcContract.KEY_SCOPE, scope.name)
+            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
             if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
         })
         fetchDomainRules()
@@ -559,12 +562,14 @@ class RemoteFirewallClient(private val context: Context) {
         rawLines: String,
         listType: DomainListType,
         scope: ConditionScope,
+        matchMode: DomainMatchMode,
         packageName: String?
     ) {
         callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULES_BULK, Bundle().apply {
             putString(FirewallIpcContract.KEY_RAW_LINES, rawLines)
             putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
             putString(FirewallIpcContract.KEY_SCOPE, scope.name)
+            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
             if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
         })
         fetchDomainRules()
@@ -575,6 +580,14 @@ class RemoteFirewallClient(private val context: Context) {
         callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_ENABLED, Bundle().apply {
             putLong(FirewallIpcContract.KEY_ID, id)
             putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
+        })
+        fetchDomainRules()
+    }
+
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
+        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_MATCH_MODE, Bundle().apply {
+            putLong(FirewallIpcContract.KEY_ID, id)
+            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
         })
         fetchDomainRules()
     }

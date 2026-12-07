@@ -187,6 +187,7 @@ class FirewallControlProvider : ContentProvider() {
                             d.pattern,
                             d.listType.name,
                             d.scope.name,
+                            d.matchMode.name,
                             d.packageName,
                             if (d.enabled) 1 else 0,
                             d.createdAt
@@ -338,8 +339,9 @@ class FirewallControlProvider : ContentProvider() {
                         val pattern = extras?.getString(FirewallIpcContract.KEY_PATTERN).orEmpty()
                         val listType = enumArg<DomainListType>(extras, FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST
                         val scope = enumArg<ConditionScope>(extras, FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS
+                        val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE
                         val pkg = extras?.getString(FirewallIpcContract.KEY_PACKAGE_NAME)
-                        val added = repo.addDomainRule(pattern, listType, scope, pkg)
+                        val added = repo.addDomainRule(pattern, listType, scope, matchMode, pkg)
                         result.putBoolean(FirewallIpcContract.KEY_OK, added)
                         resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
@@ -349,8 +351,9 @@ class FirewallControlProvider : ContentProvider() {
                         val raw = extras?.getString(FirewallIpcContract.KEY_RAW_LINES).orEmpty()
                         val listType = enumArg<DomainListType>(extras, FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST
                         val scope = enumArg<ConditionScope>(extras, FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS
+                        val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE
                         val pkg = extras?.getString(FirewallIpcContract.KEY_PACKAGE_NAME)
-                        val count = repo.addDomainRulesBulk(raw, listType, scope, pkg)
+                        val count = repo.addDomainRulesBulk(raw, listType, scope, matchMode, pkg)
                         result.putInt(FirewallIpcContract.KEY_ADDED_COUNT, count)
                         resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
@@ -360,6 +363,14 @@ class FirewallControlProvider : ContentProvider() {
                         val enabled = extras?.getBoolean(FirewallIpcContract.KEY_ENABLED, true) ?: true
                         if (id >= 0L) {
                             repo.setDomainRuleEnabled(id, enabled)
+                            resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                        }
+                    }
+                    FirewallIpcContract.METHOD_SET_DOMAIN_RULE_MATCH_MODE -> {
+                        val id = extras?.getLong(FirewallIpcContract.KEY_ID, -1L) ?: -1L
+                        val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE)
+                        if (id >= 0L && matchMode != null) {
+                            repo.setDomainRuleMatchMode(id, matchMode)
                             resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         }
                     }
@@ -439,7 +450,7 @@ class FirewallControlProvider : ContentProvider() {
         )
 
         val DOMAIN_RULES_COLUMNS = arrayOf(
-            "id", "pattern", "list_type", "scope", "package_name", "enabled", "created_at"
+            "id", "pattern", "list_type", "scope", "match_mode", "package_name", "enabled", "created_at"
         )
 
         val LOGS_COLUMNS = arrayOf(

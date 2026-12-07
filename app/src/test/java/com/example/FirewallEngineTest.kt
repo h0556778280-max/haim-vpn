@@ -246,7 +246,7 @@ class FirewallEngineTest {
     }
 
     @Test
-    fun `domain match mode flexible includes subdomains while exact matches only exact host`() {
+    fun `each domain rule enforces its own flexible or exact match mode independently`() {
         val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
         val appRules = listOf(
             AppRuleEntity(
@@ -260,27 +260,31 @@ class FirewallEngineTest {
                 id = 50,
                 pattern = "h.s",
                 listType = DomainListType.BLACKLIST,
-                scope = ConditionScope.ALWAYS
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.FLEXIBLE
+            ),
+            DomainRuleEntity(
+                id = 51,
+                pattern = "exact.s",
+                listType = DomainListType.BLACKLIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.EXACT
             )
         )
         val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
 
-        // Flexible mode: blocking h.s also blocks a.h.s
         evaluator.updateSnapshot(
-            settings = FirewallSettings(domainMatchMode = DomainMatchMode.FLEXIBLE),
+            settings = FirewallSettings(),
             appRules = appRules,
             domainRules = domainRules
         )
+
+        // Flexible rule: blocking h.s also blocks a.h.s
         assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "h.s", 443, false, wifi).verdict)
         assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "a.h.s", 443, false, wifi).verdict)
 
-        // Exact mode: blocking h.s blocks h.s ONLY, allowing a.h.s
-        evaluator.updateSnapshot(
-            settings = FirewallSettings(domainMatchMode = DomainMatchMode.EXACT),
-            appRules = appRules,
-            domainRules = domainRules
-        )
-        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "h.s", 443, false, wifi).verdict)
-        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "a.h.s", 443, false, wifi).verdict)
+        // Exact rule in the same snapshot: blocking exact.s blocks exact.s ONLY, allowing sub.exact.s
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "exact.s", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "sub.exact.s", 443, false, wifi).verdict)
     }
 }

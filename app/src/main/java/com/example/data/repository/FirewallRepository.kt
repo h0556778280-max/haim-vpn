@@ -13,6 +13,7 @@ import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.InstalledAppInfo
 import com.example.data.preferences.FirewallSettings
 import com.example.data.preferences.SettingsRepository
@@ -278,6 +279,7 @@ class FirewallRepository(
         rawPattern: String,
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
+        matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null
     ): Boolean {
         val normalized = RuleEvaluator.normalizeDomain(rawPattern)
@@ -288,6 +290,7 @@ class FirewallRepository(
                 pattern = normalized,
                 listType = listType,
                 scope = scope,
+                matchMode = matchMode,
                 packageName = targetPkg,
                 enabled = true
             )
@@ -302,6 +305,7 @@ class FirewallRepository(
         rawLines: String,
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
+        matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null
     ): Int {
         val targetPkg = packageName?.takeIf { it.isNotBlank() }
@@ -314,6 +318,7 @@ class FirewallRepository(
                     pattern = pattern,
                     listType = listType,
                     scope = scope,
+                    matchMode = matchMode,
                     packageName = targetPkg,
                     enabled = true
                 )
@@ -358,6 +363,10 @@ class FirewallRepository(
 
     suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
         dao.setDomainRuleEnabled(id, enabled)
+    }
+
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
+        dao.setDomainRuleMatchMode(id, matchMode)
     }
 
     suspend fun deleteDomainRule(id: Long) {

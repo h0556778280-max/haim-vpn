@@ -123,6 +123,7 @@ data class DomainRuleEntity(
     val pattern: String,
     val listType: DomainListType,
     val scope: ConditionScope = ConditionScope.ALWAYS,
+    val matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
     val packageName: String? = null,
     val enabled: Boolean = true,
     val createdAt: Long = 0L

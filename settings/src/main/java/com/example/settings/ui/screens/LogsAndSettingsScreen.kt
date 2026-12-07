@@ -61,12 +61,15 @@ import androidx.compose.ui.unit.dp
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.DomainListType
+import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.LogGroupingMode
 import com.example.settings.ui.BackupFeedback
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.PendingBackupImport
+import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
 import com.example.settings.ui.components.formatTimeOnly
+import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -106,7 +109,7 @@ fun LogsAndSettingsScreen(
     state: FirewallUiState,
     backupFeedback: BackupFeedback?,
     pendingImport: PendingBackupImport?,
-    onAddDomainRule: (String, DomainListType, ConditionScope, String?) -> Unit,
+    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
     onClearLogs: () -> Unit,
     onSetLogGroupingMode: (LogGroupingMode) -> Unit,
     onSetLoggingEnabled: (Boolean) -> Unit,
@@ -416,6 +419,7 @@ fun LogsAndSettingsScreen(
         val host = log.domain ?: log.destinationIp
         val baseOption = entry.groupedBaseDomain?.takeIf { !log.domain.isNullOrBlank() && it != log.domain.lowercase() }
         var useBaseDomain by remember(entry.key) { mutableStateOf(baseOption != null) }
+        var selectedRuleMatchMode by remember(entry.key) { mutableStateOf(DomainMatchMode.FLEXIBLE) }
         val targetDomainForRule = if (useBaseDomain && baseOption != null) baseOption else log.domain
 
         AlertDialog(
@@ -444,13 +448,30 @@ fun LogsAndSettingsScreen(
                                 )
                             }
                         }
+                        DomainMatchModeToggle(
+                            selected = selectedRuleMatchMode,
+                            onSelect = { selectedRuleMatchMode = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTagPrefix = "log_dialog_match_mode"
+                        )
+                        Text(
+                            text = selectedRuleMatchMode.hebrewDescription(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Button(
                                 onClick = {
-                                    onAddDomainRule(targetDomainForRule, DomainListType.BLACKLIST, ConditionScope.ALWAYS, log.packageName)
+                                    onAddDomainRule(
+                                        targetDomainForRule,
+                                        DomainListType.BLACKLIST,
+                                        ConditionScope.ALWAYS,
+                                        selectedRuleMatchMode,
+                                        log.packageName
+                                    )
                                     selectedEntry = null
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -460,7 +481,13 @@ fun LogsAndSettingsScreen(
                             }
                             Button(
                                 onClick = {
-                                    onAddDomainRule(targetDomainForRule, DomainListType.WHITELIST, ConditionScope.ALWAYS, log.packageName)
+                                    onAddDomainRule(
+                                        targetDomainForRule,
+                                        DomainListType.WHITELIST,
+                                        ConditionScope.ALWAYS,
+                                        selectedRuleMatchMode,
+                                        log.packageName
+                                    )
                                     selectedEntry = null
                                 },
                                 modifier = Modifier.weight(1f)
@@ -474,7 +501,13 @@ fun LogsAndSettingsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    onAddDomainRule(targetDomainForRule, DomainListType.BLACKLIST, ConditionScope.ALWAYS, null)
+                                    onAddDomainRule(
+                                        targetDomainForRule,
+                                        DomainListType.BLACKLIST,
+                                        ConditionScope.ALWAYS,
+                                        selectedRuleMatchMode,
+                                        null
+                                    )
                                     selectedEntry = null
                                 },
                                 modifier = Modifier.weight(1f)
@@ -483,7 +516,13 @@ fun LogsAndSettingsScreen(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    onAddDomainRule(targetDomainForRule, DomainListType.WHITELIST, ConditionScope.ALWAYS, null)
+                                    onAddDomainRule(
+                                        targetDomainForRule,
+                                        DomainListType.WHITELIST,
+                                        ConditionScope.ALWAYS,
+                                        selectedRuleMatchMode,
+                                        null
+                                    )
                                     selectedEntry = null
                                 },
                                 modifier = Modifier.weight(1f)

@@ -59,13 +59,16 @@ import com.example.settings.model.AppRuleEntity
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.DomainFilterMode
 import com.example.settings.model.DomainListType
+import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.DomainRuleEntity
 import com.example.settings.ui.AppWithRule
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.components.AppIconImage
 import com.example.settings.ui.components.CompactActionSelector
+import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
 import com.example.settings.ui.components.actionColor
+import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
 
 private enum class AppFilterTab(val label: String) {
@@ -91,7 +94,8 @@ fun AppsScreen(
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) -> Unit,
-    onAddAppDomainRule: (String, DomainListType, ConditionScope, String) -> Unit,
+    onAddAppDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String) -> Unit,
+    onSetDomainRuleMatchMode: (Long, DomainMatchMode) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
     onToggleShowSystemApps: (Boolean) -> Unit,
     onApplyActionToAllSystemApps: (AppRuleAction) -> Unit,
@@ -298,9 +302,10 @@ fun AppsScreen(
             onUpdateRule = { def, wifi, cell, nf, et, mode ->
                 onUpdateAppRuleFields(selectedApp.app.packageName, def, wifi, cell, nf, et, mode)
             },
-            onAddDomain = { pattern, listType, scope ->
-                onAddAppDomainRule(pattern, listType, scope, selectedApp.app.packageName)
+            onAddDomain = { pattern, listType, scope, matchMode ->
+                onAddAppDomainRule(pattern, listType, scope, matchMode, selectedApp.app.packageName)
             },
+            onSetDomainMatchMode = onSetDomainRuleMatchMode,
             onDeleteDomain = onDeleteDomainRule
         )
     }
@@ -419,7 +424,8 @@ private fun AppRuleDetailSheet(
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) -> Unit,
-    onAddDomain: (String, DomainListType, ConditionScope) -> Unit,
+    onAddDomain: (String, DomainListType, ConditionScope, DomainMatchMode) -> Unit,
+    onSetDomainMatchMode: (Long, DomainMatchMode) -> Unit,
     onDeleteDomain: (Long) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -427,6 +433,7 @@ private fun AppRuleDetailSheet(
     var newDomainText by remember { mutableStateOf("") }
     var newListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var newScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
+    var newMatchMode by remember { mutableStateOf(DomainMatchMode.FLEXIBLE) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -525,7 +532,7 @@ private fun AppRuleDetailSheet(
                 IconButton(
                     onClick = {
                         if (newDomainText.isNotBlank()) {
-                            onAddDomain(newDomainText, newListType, newScope)
+                            onAddDomain(newDomainText, newListType, newScope, newMatchMode)
                             newDomainText = ""
                         }
                     },
@@ -556,6 +563,20 @@ private fun AppRuleDetailSheet(
                 )
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                DomainMatchModeToggle(
+                    selected = newMatchMode,
+                    onSelect = { newMatchMode = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagPrefix = "per_app_new_match_mode"
+                )
+                Text(
+                    text = newMatchMode.hebrewDescription(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -572,29 +593,40 @@ private fun AppRuleDetailSheet(
             }
 
             appDomainRules.forEach { dr ->
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(dr.pattern, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        Text(
-                            "${if (dr.listType == DomainListType.WHITELIST) "מותר (לבנה)" else "חסום (שחורה)"} · ${dr.scope.hebrewLabel()}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (dr.listType == DomainListType.WHITELIST) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                        )
-                    }
-                    IconButton(
-                        onClick = { onDeleteDomain(dr.id) },
-                        modifier = Modifier.size(48.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = "מחק כתובת", tint = MaterialTheme.colorScheme.error)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(dr.pattern, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${if (dr.listType == DomainListType.WHITELIST) "מותר (לבנה)" else "חסום (שחורה)"} · ${dr.scope.hebrewLabel()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (dr.listType == DomainListType.WHITELIST) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDeleteDomain(dr.id) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "מחק כתובת", tint = MaterialTheme.colorScheme.error)
+                        }
                     }
+                    DomainMatchModeToggle(
+                        selected = dr.matchMode,
+                        onSelect = { mode -> onSetDomainMatchMode(dr.id, mode) },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTagPrefix = "per_app_rule_match_mode_${dr.id}"
+                    )
                 }
             }
             Spacer(Modifier.height(8.dp))

@@ -37,8 +37,10 @@ import androidx.compose.ui.unit.dp
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.DomainFilterMode
+import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.FilterProvider
 import com.example.settings.model.NetworkTransport
+import androidx.compose.ui.platform.testTag
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +71,16 @@ fun ConditionScope.hebrewLabel(): String = when (this) {
     ConditionScope.CELLULAR_ONLY -> "סלולר (SIM) בלבד"
     ConditionScope.NETFREE_ONLY -> "נטפרי בלבד"
     ConditionScope.ETROG_ONLY -> "אתרוג בלבד"
+}
+
+fun DomainMatchMode.shortHebrewLabel(): String = when (this) {
+    DomainMatchMode.FLEXIBLE -> "גמיש"
+    DomainMatchMode.EXACT -> "מדויק"
+}
+
+fun DomainMatchMode.hebrewDescription(): String = when (this) {
+    DomainMatchMode.FLEXIBLE -> "גמיש: H.S כולל גם A.H.S"
+    DomainMatchMode.EXACT -> "מדויק: H.S בלבד (ללא A.H.S)"
 }
 
 fun NetworkTransport.hebrewLabel(): String = when (this) {
@@ -206,6 +218,52 @@ fun CompactActionSelector(
             ) {
                 Text(
                     text = option.shortHebrewLabel(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun DomainMatchModeToggle(
+    selected: DomainMatchMode,
+    onSelect: (DomainMatchMode) -> Unit,
+    modifier: Modifier = Modifier,
+    testTagPrefix: String = "match_mode"
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        DomainMatchMode.entries.forEach { mode ->
+            val isSelected = mode == selected
+            val tint = if (mode == DomainMatchMode.FLEXIBLE) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.secondary
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isSelected) tint.copy(alpha = 0.22f) else Color.Transparent)
+                    .clickable(role = Role.RadioButton) { onSelect(mode) }
+                    .testTag("${testTagPrefix}_${mode.name.lowercase()}")
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = mode.shortHebrewLabel(),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,

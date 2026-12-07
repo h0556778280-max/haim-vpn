@@ -5,6 +5,7 @@ import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
 import com.example.data.model.NetworkTransport
 
@@ -36,6 +37,13 @@ class FirewallConverters {
     @TypeConverter
     fun toDomainListType(value: String): DomainListType =
         runCatching { DomainListType.valueOf(value) }.getOrDefault(DomainListType.BLACKLIST)
+
+    @TypeConverter
+    fun fromDomainMatchMode(value: DomainMatchMode): String = value.name
+
+    @TypeConverter
+    fun toDomainMatchMode(value: String): DomainMatchMode =
+        runCatching { DomainMatchMode.valueOf(value) }.getOrDefault(DomainMatchMode.FLEXIBLE)
 
     @TypeConverter
     fun fromNetworkTransport(value: NetworkTransport): String = value.name

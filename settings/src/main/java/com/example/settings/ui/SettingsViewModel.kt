@@ -191,10 +191,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         pattern: String,
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
+        matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null
     ) {
         viewModelScope.launch {
-            client.addDomainRule(pattern, listType, scope, packageName)
+            client.addDomainRule(pattern, listType, scope, matchMode, packageName)
         }
     }
 
@@ -202,16 +203,23 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         rawLines: String,
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
+        matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null
     ) {
         viewModelScope.launch {
-            client.addDomainRulesBulk(rawLines, listType, scope, packageName)
+            client.addDomainRulesBulk(rawLines, listType, scope, matchMode, packageName)
         }
     }
 
     fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
         viewModelScope.launch {
             client.setDomainRuleEnabled(id, enabled)
+        }
+    }
+
+    fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
+        viewModelScope.launch {
+            client.setDomainRuleMatchMode(id, matchMode)
         }
     }
 

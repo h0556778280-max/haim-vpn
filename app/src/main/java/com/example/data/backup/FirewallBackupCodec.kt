@@ -63,6 +63,7 @@ object FirewallBackupCodec {
                     "pattern" to rule.pattern,
                     "listType" to rule.listType.name,
                     "scope" to rule.scope.name,
+                    "matchMode" to rule.matchMode.name,
                     "packageName" to rule.packageName,
                     "enabled" to rule.enabled,
                     "createdAt" to rule.createdAt
@@ -166,6 +167,7 @@ object FirewallBackupCodec {
                     pattern = normalizedPattern,
                     listType = parseEnum(obj["listType"] as? String, DomainListType.BLACKLIST),
                     scope = parseEnum(obj["scope"] as? String, ConditionScope.ALWAYS),
+                    matchMode = parseEnum(obj["matchMode"] as? String, parsedSettings.domainMatchMode),
                     packageName = pkg,
                     enabled = obj["enabled"] as? Boolean ?: true,
                     createdAt = (obj["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
