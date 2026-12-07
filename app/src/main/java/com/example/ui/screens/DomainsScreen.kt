@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,7 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -21,8 +22,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -34,6 +37,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -53,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.db.DomainRuleEntity
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainListType
+import com.example.data.model.InstalledAppInfo
 import com.example.ui.FirewallUiState
 import com.example.ui.components.StatusPill
 import com.example.ui.components.hebrewLabel
@@ -61,19 +66,32 @@ import com.example.ui.components.hebrewLabel
 fun DomainsScreen(
     state: FirewallUiState,
     onAddDomainRule: (String, DomainListType, ConditionScope, String?) -> Unit,
-    onAddDomainsBulk: (String, DomainListType, ConditionScope) -> Unit,
+    onAddDomainsBulk: (String, DomainListType, ConditionScope, String?) -> Unit,
     onToggleDomainRule: (Long, Boolean) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedListType by remember { mutableStateOf(DomainListType.WHITELIST) }
+    var selectedListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var selectedScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
+    var selectedTargetPkg by remember { mutableStateOf<String?>(null) } // null = Global
+    var showAppPicker by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
     var showBulkDialog by remember { mutableStateOf(false) }
 
-    val filteredRules = remember(state.domainRules, selectedListType) {
-        state.domainRules.filter { it.listType == selectedListType }
+    val appLabelsByPkg = remember(state.apps) {
+        state.apps.associate { it.app.packageName to it.app.label }
     }
+
+    val filteredRules = remember(state.domainRules, selectedListType, selectedTargetPkg) {
+        state.domainRules.filter { rule ->
+            rule.listType == selectedListType &&
+                (selectedTargetPkg == null || rule.packageName == selectedTargetPkg)
+        }
+    }
+
+    val selectedTargetLabel = selectedTargetPkg?.let { pkg ->
+        appLabelsByPkg[pkg] ?: pkg
+    } ?: "גלובלי (כל האפליקציות)"
 
     Column(
         modifier = modifier
@@ -87,35 +105,17 @@ fun DomainsScreen(
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Whitelist vs Blacklist Switcher
+            // Blacklist vs Whitelist Switcher
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val isWhite = selectedListType == DomainListType.WHITELIST
-                FilledTonalButton(
-                    onClick = { selectedListType = DomainListType.WHITELIST },
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (isWhite) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                        contentColor = if (isWhite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("tab_whitelist")
-                ) {
-                    Text(
-                        text = "רשימה לבנה (${state.domainRules.count { it.listType == DomainListType.WHITELIST }})",
-                        fontWeight = if (isWhite) FontWeight.Bold else FontWeight.Normal,
-                        maxLines = 1
-                    )
-                }
+                val isBlack = selectedListType == DomainListType.BLACKLIST
                 FilledTonalButton(
                     onClick = { selectedListType = DomainListType.BLACKLIST },
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (!isWhite) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
-                        contentColor = if (!isWhite) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        containerColor = if (isBlack) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
+                        contentColor = if (isBlack) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -125,10 +125,46 @@ fun DomainsScreen(
                 ) {
                     Text(
                         text = "רשימה שחורה (${state.domainRules.count { it.listType == DomainListType.BLACKLIST }})",
-                        fontWeight = if (!isWhite) FontWeight.Bold else FontWeight.Normal,
+                        fontWeight = if (isBlack) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1
                     )
                 }
+                FilledTonalButton(
+                    onClick = { selectedListType = DomainListType.WHITELIST },
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (!isBlack) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                        contentColor = if (!isBlack) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("tab_whitelist")
+                ) {
+                    Text(
+                        text = "רשימה לבנה (${state.domainRules.count { it.listType == DomainListType.WHITELIST }})",
+                        fontWeight = if (!isBlack) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Target App Picker button (Global vs specific app Z / S)
+            OutlinedButton(
+                onClick = { showAppPicker = true },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 46.dp)
+                    .testTag("domain_target_app_btn")
+            ) {
+                Icon(Icons.Default.Apps, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    text = "שיוך: $selectedTargetLabel",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // Add domain input + bulk button
@@ -150,7 +186,7 @@ fun DomainsScreen(
                 IconButton(
                     onClick = {
                         if (domainInput.isNotBlank()) {
-                            onAddDomainRule(domainInput, selectedListType, selectedScope, null)
+                            onAddDomainRule(domainInput, selectedListType, selectedScope, selectedTargetPkg)
                             domainInput = ""
                         }
                     },
@@ -224,7 +260,7 @@ fun DomainsScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "הוסף דומיין כמו example.com או *.google.com ובחר תנאי רשת (Wi-Fi / סלולר / נטפרי / אתרוג).",
+                            text = "בחר 'גלובלי' או אפליקציה מסוימת למעלה, והוסף כתובת לחסימה או התרה.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -237,8 +273,10 @@ fun DomainsScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(filteredRules, key = { it.id }) { rule ->
+                        val appLabel = rule.packageName?.let { appLabelsByPkg[it] ?: it.substringAfterLast('.') }
                         DomainRuleCard(
                             rule = rule,
+                            appLabel = appLabel,
                             onToggle = { enabled -> onToggleDomainRule(rule.id, enabled) },
                             onDelete = { onDeleteDomainRule(rule.id) }
                         )
@@ -252,11 +290,24 @@ fun DomainsScreen(
         BulkDomainDialog(
             listType = selectedListType,
             scope = selectedScope,
+            targetLabel = selectedTargetLabel,
             onDismiss = { showBulkDialog = false },
             onConfirm = { text ->
-                onAddDomainsBulk(text, selectedListType, selectedScope)
+                onAddDomainsBulk(text, selectedListType, selectedScope, selectedTargetPkg)
                 showBulkDialog = false
             }
+        )
+    }
+
+    if (showAppPicker) {
+        AppTargetPickerDialog(
+            apps = state.apps.map { it.app },
+            selectedPkg = selectedTargetPkg,
+            onSelect = { pkg ->
+                selectedTargetPkg = pkg
+                showAppPicker = false
+            },
+            onDismiss = { showAppPicker = false }
         )
     }
 }
@@ -264,6 +315,7 @@ fun DomainsScreen(
 @Composable
 private fun DomainRuleCard(
     rule: DomainRuleEntity,
+    appLabel: String?,
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit
 ) {
@@ -299,8 +351,10 @@ private fun DomainRuleCard(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     StatusPill(text = rule.scope.hebrewLabel(), color = accent)
-                    rule.packageName?.let { pkg ->
-                        StatusPill(text = pkg.substringAfterLast('.'), color = MaterialTheme.colorScheme.secondary)
+                    if (appLabel != null) {
+                        StatusPill(text = appLabel, color = MaterialTheme.colorScheme.secondary)
+                    } else {
+                        StatusPill(text = "גלובלי", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -323,9 +377,95 @@ private fun DomainRuleCard(
 }
 
 @Composable
+private fun AppTargetPickerDialog(
+    apps: List<InstalledAppInfo>,
+    selectedPkg: String?,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(apps, query) {
+        if (query.isBlank()) apps
+        else {
+            val q = query.trim().lowercase()
+            apps.filter { it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("בחר אפליקציה לשיוך") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("חיפוש אפליקציה...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selectedPkg == null) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                )
+                                .clickable { onSelect(null) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text("גלובלי (כל האפליקציות)", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    items(filtered, key = { it.packageName }) { app ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selectedPkg == app.packageName) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                )
+                                .clickable { onSelect(app.packageName) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                                Text(
+                                    app.packageName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("סגור") }
+        }
+    )
+}
+
+@Composable
 private fun BulkDomainDialog(
     listType: DomainListType,
     scope: ConditionScope,
+    targetLabel: String,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -340,7 +480,7 @@ private fun BulkDomainDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "הדבק כתובת בכל שורה (תנאי: ${scope.hebrewLabel()})",
+                    "שיוך: $targetLabel · תנאי: ${scope.hebrewLabel()}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(

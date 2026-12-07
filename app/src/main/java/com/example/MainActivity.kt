@@ -232,6 +232,7 @@ fun NetWallRoot(viewModel: FirewallViewModel = viewModel()) {
                             onProbeNetwork = viewModel::triggerNetworkProbe,
                             onOpenVpnSystemSettings = openVpnSettings,
                             onSetDefaultNewAppAction = viewModel::setDefaultNewAppAction,
+                            onSetDefaultSystemAppAction = viewModel::setDefaultSystemAppAction,
                             onSetGlobalDomainMode = viewModel::setGlobalDomainMode,
                             onSetManualProvider = viewModel::setManualProviderOverride
                         )
@@ -244,7 +245,9 @@ fun NetWallRoot(viewModel: FirewallViewModel = viewModel()) {
                             onUpdateAppRuleFields = viewModel::updateAppRuleFields,
                             onAddAppDomainRule = viewModel::addDomainRule,
                             onDeleteDomainRule = viewModel::deleteDomainRule,
-                            onToggleShowSystemApps = viewModel::setShowSystemApps
+                            onToggleShowSystemApps = viewModel::setShowSystemApps,
+                            onApplyActionToAllSystemApps = viewModel::applyActionToAllSystemApps,
+                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault
                         )
                     }
                     composable(ROUTE_DOMAINS) {

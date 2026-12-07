@@ -18,6 +18,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class FirewallSettings(
     val vpnDesiredEnabled: Boolean = false,
     val defaultNewAppAction: AppRuleAction = AppRuleAction.ALLOW,
+    val defaultSystemAppAction: AppRuleAction = AppRuleAction.ALLOW,
     val globalDomainMode: DomainFilterMode = DomainFilterMode.BLACKLIST_ONLY,
     val loggingEnabled: Boolean = true,
     val showSystemApps: Boolean = false,
@@ -33,6 +34,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val VPN_DESIRED_ENABLED = booleanPreferencesKey("vpn_desired_enabled")
         val DEFAULT_NEW_APP_ACTION = stringPreferencesKey("default_new_app_action")
+        val DEFAULT_SYSTEM_APP_ACTION = stringPreferencesKey("default_system_app_action")
         val GLOBAL_DOMAIN_MODE = stringPreferencesKey("global_domain_mode")
         val LOGGING_ENABLED = booleanPreferencesKey("logging_enabled")
         val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
@@ -47,6 +49,9 @@ class SettingsRepository(private val context: Context) {
         FirewallSettings(
             vpnDesiredEnabled = prefs[Keys.VPN_DESIRED_ENABLED] ?: false,
             defaultNewAppAction = prefs[Keys.DEFAULT_NEW_APP_ACTION]
+                ?.let { runCatching { AppRuleAction.valueOf(it) }.getOrNull() }
+                ?: AppRuleAction.ALLOW,
+            defaultSystemAppAction = prefs[Keys.DEFAULT_SYSTEM_APP_ACTION]
                 ?.let { runCatching { AppRuleAction.valueOf(it) }.getOrNull() }
                 ?: AppRuleAction.ALLOW,
             globalDomainMode = prefs[Keys.GLOBAL_DOMAIN_MODE]
@@ -73,6 +78,11 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDefaultNewAppAction(action: AppRuleAction) {
         val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
         context.dataStore.edit { it[Keys.DEFAULT_NEW_APP_ACTION] = safe.name }
+    }
+
+    suspend fun setDefaultSystemAppAction(action: AppRuleAction) {
+        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
+        context.dataStore.edit { it[Keys.DEFAULT_SYSTEM_APP_ACTION] = safe.name }
     }
 
     suspend fun setGlobalDomainMode(mode: DomainFilterMode) {

@@ -26,11 +26,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 class NetworkDetector(private val context: Context) {
@@ -179,6 +181,7 @@ class NetworkDetector(private val context: Context) {
 
         val manual = settings.manualProviderOverride
         val prev = _networkContext.value
+        val (hasNetfreeCert, hasEtrogCert) = inspectInstalledCaCerts(settings)
 
         val updated = prev.copy(
             transport = transport,
@@ -188,6 +191,8 @@ class NetworkDetector(private val context: Context) {
             dnsServers = dnsStrings,
             provider = manual ?: if (net == null) FilterProvider.UNKNOWN else prev.provider,
             isManualProviderOverride = manual != null,
+            netfreeCertInstalled = hasNetfreeCert,
+            etrogCertInstalled = hasEtrogCert,
             probeSummary = if (manual != null) {
                 "בחירה ידנית: ${providerLabel(manual)}"
             } else if (net == null) {
@@ -362,13 +367,50 @@ class NetworkDetector(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun inspectInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
+        val etrogWords = settings.etrogKeywords
+            .split(',', ';')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+
+        var foundNetfree = false
+        var foundEtrog = false
+
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null, null)
+            val aliases = ks.aliases()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement()
+                val cert = ks.getCertificate(alias) as? X509Certificate ?: continue
+                val info = "${cert.subjectX500Principal.name} ${cert.issuerX500Principal.name}".lowercase()
+                if (info.contains("netfree")) foundNetfree = true
+                if (etrogWords.any { info.contains(it) }) foundEtrog = true
+                if (foundNetfree && foundEtrog) break
+            }
+        }
+        return foundNetfree to foundEtrog
+    }
+
     private fun createTrustAllSslFactory() = SSLContext.getInstance("TLS").apply {
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+        val defaultTmf = runCatching {
+            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(null as KeyStore?)
+            }
+        }.getOrNull()
+        val defaultTm = defaultTmf?.trustManagers?.filterIsInstance<X509TrustManager>()?.firstOrNull()
+
+        val probeTm = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                // Delegate to OS TrustManager (which trusts System + User NetFree CA certs via network_security_config)
+                // while still allowing peer-issuer inspection if the device hasn't installed the filter CA yet.
+                runCatching { defaultTm?.checkServerTrusted(chain, authType) }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> =
+                defaultTm?.acceptedIssuers ?: emptyArray()
         })
-        init(null, trustAll, null)
+        init(null, probeTm, null)
     }.socketFactory
 
     companion object {

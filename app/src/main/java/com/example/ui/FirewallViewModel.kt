@@ -193,6 +193,24 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setDefaultSystemAppAction(action: AppRuleAction) {
+        viewModelScope.launch {
+            settingsRepo.setDefaultSystemAppAction(action)
+        }
+    }
+
+    fun applyActionToAllSystemApps(action: AppRuleAction) {
+        viewModelScope.launch {
+            repository.applyActionToAllSystemApps(action)
+        }
+    }
+
+    fun resetSystemAppsToDefault(defaultAction: AppRuleAction) {
+        viewModelScope.launch {
+            repository.resetSystemAppsToDefault(defaultAction)
+        }
+    }
+
     fun setGlobalDomainMode(mode: DomainFilterMode) {
         viewModelScope.launch {
             settingsRepo.setGlobalDomainMode(mode)

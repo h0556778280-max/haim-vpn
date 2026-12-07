@@ -28,6 +28,7 @@ data class RuleSnapshot(
     val ownPackageName: String,
     val settings: FirewallSettings = FirewallSettings(),
     val appRules: Map<String, AppRuleEntity> = emptyMap(),
+    val systemPackages: Set<String> = emptySet(),
     val globalDomainRules: List<DomainRuleEntity> = emptyList(),
     val perAppDomainRules: Map<String, List<DomainRuleEntity>> = emptyMap()
 )
@@ -39,7 +40,8 @@ class RuleEvaluator(private val ownPackageName: String) {
     fun updateSnapshot(
         settings: FirewallSettings,
         appRules: List<AppRuleEntity>,
-        domainRules: List<DomainRuleEntity>
+        domainRules: List<DomainRuleEntity>,
+        systemPackages: Set<String> = emptySet()
     ) {
         val appMap = HashMap<String, AppRuleEntity>(appRules.size)
         for (rule in appRules) {
@@ -63,6 +65,7 @@ class RuleEvaluator(private val ownPackageName: String) {
                 ownPackageName = ownPackageName,
                 settings = settings,
                 appRules = appMap,
+                systemPackages = systemPackages,
                 globalDomainRules = globalDomains,
                 perAppDomainRules = perAppDomains
             )
@@ -80,11 +83,18 @@ class RuleEvaluator(private val ownPackageName: String) {
             return AppRuleAction.ALLOW to DomainFilterMode.BLACKLIST_ONLY
         }
 
-        val rule = if (packageName != null) snap.appRules[packageName] else null
-        val fallbackAction = snap.settings.defaultNewAppAction
+        val isSystem = packageName != null && (
+            packageName in snap.systemPackages || packageName.startsWith("uid:")
+        )
+        val fallbackAction = if (isSystem) {
+            snap.settings.defaultSystemAppAction
+        } else {
+            snap.settings.defaultNewAppAction
+        }
+        val resolvedFallback = if (fallbackAction == AppRuleAction.INHERIT) AppRuleAction.ALLOW else fallbackAction
 
+        val rule = if (packageName != null) snap.appRules[packageName] else null
         if (rule == null) {
-            val resolvedFallback = if (fallbackAction == AppRuleAction.INHERIT) AppRuleAction.ALLOW else fallbackAction
             return resolvedFallback to snap.settings.globalDomainMode
         }
 
@@ -114,11 +124,11 @@ class RuleEvaluator(private val ownPackageName: String) {
             return transportOverride to effectiveMode
         }
 
-        // Priority 3: App default -> Global fallback
+        // Priority 3: App default -> Global/System fallback
         val baseAction = if (rule.defaultAction != AppRuleAction.INHERIT) {
             rule.defaultAction
         } else {
-            fallbackAction
+            resolvedFallback
         }
         return baseAction to effectiveMode
     }

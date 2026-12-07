@@ -49,7 +49,9 @@ data class NetworkContext(
     val dnsServers: List<String> = emptyList(),
     val probeSummary: String = "",
     val lastProbeTimestampMs: Long = 0L,
-    val isManualProviderOverride: Boolean = false
+    val isManualProviderOverride: Boolean = false,
+    val netfreeCertInstalled: Boolean = false,
+    val etrogCertInstalled: Boolean = false
 )
 
 data class InstalledAppInfo(

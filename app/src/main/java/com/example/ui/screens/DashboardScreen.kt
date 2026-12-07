@@ -74,6 +74,7 @@ fun DashboardScreen(
     onProbeNetwork: () -> Unit,
     onOpenVpnSystemSettings: () -> Unit,
     onSetDefaultNewAppAction: (AppRuleAction) -> Unit,
+    onSetDefaultSystemAppAction: (AppRuleAction) -> Unit,
     onSetGlobalDomainMode: (DomainFilterMode) -> Unit,
     onSetManualProvider: (FilterProvider?) -> Unit,
     modifier: Modifier = Modifier
@@ -330,6 +331,25 @@ fun DashboardScreen(
                             color = providerColor
                         )
                     }
+                    val certStatusText = when {
+                        netCtx.netfreeCertInstalled && netCtx.etrogCertInstalled ->
+                            "תעודות אבטחה במכשיר: נטפרי ואתרוג אמינות ✓"
+                        netCtx.netfreeCertInstalled ->
+                            "תעודת נטפרי מותקנת ואמינה באפליקציה ✓"
+                        netCtx.etrogCertInstalled ->
+                            "תעודת אתרוג/רימון מותקנת ואמינה באפליקציה ✓"
+                        else ->
+                            "תעודות סינון נטפרי/אתרוג: תמיכת תעודות משתמש פעילה (לא הותקנה תעודה במכשיר)"
+                    }
+                    Text(
+                        text = certStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (netCtx.netfreeCertInstalled || netCtx.etrogCertInstalled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
 
                     // Manual Provider Override menu (helpful for quick testing or custom networks)
                     var menuExpanded by remember { mutableStateOf(false) }
@@ -400,7 +420,7 @@ fun DashboardScreen(
                     )
 
                     Text(
-                        text = "כלל לאפליקציות ללא הגדרה פרטנית:",
+                        text = "אפליקציות רגילות (ברירת מחדל):",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -411,6 +431,20 @@ fun DashboardScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("global_default_action_selector")
+                    )
+
+                    Text(
+                        text = "אפליקציות מערכת (ברירת מחדל):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    CompactActionSelector(
+                        selected = state.settings.defaultSystemAppAction,
+                        options = listOf(AppRuleAction.ALLOW, AppRuleAction.DOMAIN_FILTER, AppRuleAction.BLOCK),
+                        onSelect = onSetDefaultSystemAppAction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("system_default_action_selector")
                     )
 
                     Text(

@@ -151,4 +151,80 @@ class FirewallEngineTest {
         val host = PacketParser.extractHttpHost(httpBytes, 0, httpBytes.size)
         assertEquals("www.etrog.net.il", host)
     }
+
+    @Test
+    fun `system apps use defaultSystemAppAction independently of regular apps and support per-app overrides`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        evaluator.updateSnapshot(
+            settings = FirewallSettings(
+                defaultNewAppAction = AppRuleAction.ALLOW,
+                defaultSystemAppAction = AppRuleAction.BLOCK
+            ),
+            appRules = listOf(
+                AppRuleEntity(
+                    packageName = "com.android.providers.downloads",
+                    defaultAction = AppRuleAction.ALLOW
+                )
+            ),
+            domainRules = emptyList(),
+            systemPackages = setOf("com.android.providers.downloads", "com.android.vending", "uid:1000")
+        )
+
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+        // Regular app without rule -> ALLOW
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("org.telegram.messenger", "t.me", 443, false, wifi).verdict)
+        // System app without rule -> defaultSystemAppAction (BLOCK)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.android.vending", "play.googleapis.com", 443, false, wifi).verdict)
+        // Special system UID without rule -> defaultSystemAppAction (BLOCK)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("uid:1000", "connectivitycheck.gstatic.com", 443, false, wifi).verdict)
+        // System app with explicit ALLOW override -> ALLOW
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.android.providers.downloads", "dl.example.com", 443, false, wifi).verdict)
+    }
+
+    @Test
+    fun `per-app domain blacklists are isolated so app Z blocks Y and app S blocks H`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        evaluator.updateSnapshot(
+            settings = FirewallSettings(
+                defaultNewAppAction = AppRuleAction.ALLOW,
+                globalDomainMode = DomainFilterMode.WHITELIST_ONLY
+            ),
+            appRules = listOf(
+                AppRuleEntity(
+                    packageName = "com.example.appz",
+                    defaultAction = AppRuleAction.DOMAIN_FILTER,
+                    domainFilterMode = DomainFilterMode.BLACKLIST_ONLY
+                ),
+                AppRuleEntity(
+                    packageName = "com.example.apps",
+                    defaultAction = AppRuleAction.DOMAIN_FILTER,
+                    domainFilterMode = DomainFilterMode.BLACKLIST_ONLY
+                )
+            ),
+            domainRules = listOf(
+                DomainRuleEntity(
+                    id = 10,
+                    pattern = "y.example.com",
+                    listType = DomainListType.BLACKLIST,
+                    scope = ConditionScope.ALWAYS,
+                    packageName = "com.example.appz"
+                ),
+                DomainRuleEntity(
+                    id = 11,
+                    pattern = "h.example.com",
+                    listType = DomainListType.BLACKLIST,
+                    scope = ConditionScope.ALWAYS,
+                    packageName = "com.example.apps"
+                )
+            )
+        )
+
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+        // App Z blocks Y, allows H
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.appz", "y.example.com", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.appz", "h.example.com", 443, false, wifi).verdict)
+        // App S blocks H, allows Y
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.apps", "h.example.com", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.apps", "y.example.com", 443, false, wifi).verdict)
+    }
 }

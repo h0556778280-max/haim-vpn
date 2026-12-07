@@ -54,11 +54,16 @@ class FirewallRepository(
             combine(
                 settingsRepository.settingsFlow,
                 dao.observeAllAppRules(),
-                dao.observeAllDomainRules()
-            ) { settings, appRules, domainRules ->
-                Triple(settings, appRules, domainRules)
-            }.collect { (settings, appRules, domainRules) ->
-                ruleEvaluator.updateSnapshot(settings, appRules, domainRules)
+                dao.observeAllDomainRules(),
+                _installedApps
+            ) { settings, appRules, domainRules, apps ->
+                val systemPkgs = apps.asSequence()
+                    .filter { it.isSystemApp }
+                    .map { it.packageName }
+                    .toSet()
+                Quad(settings, appRules, domainRules, systemPkgs)
+            }.collect { (settings, appRules, domainRules, systemPkgs) ->
+                ruleEvaluator.updateSnapshot(settings, appRules, domainRules, systemPkgs)
             }
         }
         repoScope.launch {
@@ -66,15 +71,34 @@ class FirewallRepository(
         }
     }
 
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     suspend fun refreshInstalledApps() = withContext(Dispatchers.IO) {
         val flags = PackageManager.GET_META_DATA
         val packages = packageManager.getInstalledPackages(flags)
         val ownPkg = context.packageName
-        val result = ArrayList<InstalledAppInfo>(packages.size)
+        val result = ArrayList<InstalledAppInfo>(packages.size + 4)
 
+        // Special OS / System UIDs so system-level traffic can always be controlled individually
+        val specialSystemEntries = listOf(
+            InstalledAppInfo("uid:1000", 1000, "מערכת אנדרואיד (UID 1000)", isSystemApp = true),
+            InstalledAppInfo("uid:0", 0, "ליבה ו-Root (UID 0)", isSystemApp = true),
+            InstalledAppInfo("uid:1051", 1051, "שירות DNS מערכתי (Netd)", isSystemApp = true)
+        )
+        result.addAll(specialSystemEntries)
+        specialSystemEntries.forEach {
+            uidLabelCache[it.uid] = it.label
+            uidPackagesCache[it.uid] = listOf(it.packageName)
+        }
+
+        val seenPackages = HashSet<String>(packages.size)
         for (pkgInfo in packages) {
             val appInfo = pkgInfo.applicationInfo ?: continue
             if (pkgInfo.packageName == ownPkg) continue
+            // Skip packages sharing UID 1000 since Android identifies them collectively as uid:1000 at socket level
+            if (appInfo.uid == 1000) continue
+            if (!seenPackages.add(pkgInfo.packageName)) continue
+
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
                 (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
             val label = runCatching { appInfo.loadLabel(packageManager).toString() }
@@ -96,6 +120,7 @@ class FirewallRepository(
     }
 
     fun getAppIcon(packageName: String): Drawable? {
+        if (packageName.startsWith("uid:")) return null
         iconCache[packageName]?.let { return it }
         return runCatching {
             packageManager.getApplicationIcon(packageName).also {
@@ -105,22 +130,49 @@ class FirewallRepository(
     }
 
     fun resolvePackageForUid(uid: Int): String? {
-        if (uid <= 0) return null
+        if (uid < 0) return null
+        if (uid == 0) return "uid:0"
+        if (uid == 1000) return "uid:1000"
+        if (uid == 1051) return "uid:1051"
         if (uid == android.os.Process.myUid()) return context.packageName
         uidPackagesCache[uid]?.firstOrNull()?.let { return it }
         val pkgs = runCatching { packageManager.getPackagesForUid(uid)?.toList() }.getOrNull().orEmpty()
         if (pkgs.isNotEmpty()) {
+            val pkg = pkgs.first()
             uidPackagesCache[uid] = pkgs
-            return pkgs.first()
+            ensureRuntimePackageKnown(pkg, uid)
+            return pkg
         }
-        return null
+        val fallback = "uid:$uid"
+        uidPackagesCache[uid] = listOf(fallback)
+        ensureRuntimePackageKnown(fallback, uid)
+        return fallback
+    }
+
+    private fun ensureRuntimePackageKnown(packageName: String, uid: Int) {
+        if (packageName == context.packageName) return
+        val current = _installedApps.value
+        if (current.any { it.packageName == packageName }) return
+        val isSystem = packageName.startsWith("uid:") || uid < 10000
+        val label = if (packageName.startsWith("uid:")) {
+            "רכיב מערכת ($packageName)"
+        } else {
+            runCatching {
+                packageManager.getApplicationInfo(packageName, 0).loadLabel(packageManager).toString()
+            }.getOrDefault(packageName)
+        }
+        uidLabelCache[uid] = label
+        _installedApps.value = (current + InstalledAppInfo(packageName, uid, label, isSystem))
+            .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
     }
 
     fun resolveLabelForUid(uid: Int, packageName: String?): String {
-        if (uid == 0) return "מערכת (Root)"
-        if (uid == 1000) return "מערכת אנדרואיד"
+        if (uid == 0) return "ליבה ו-Root (UID 0)"
+        if (uid == 1000) return "מערכת אנדרואיד (UID 1000)"
+        if (uid == 1051) return "שירות DNS מערכתי (Netd)"
         uidLabelCache[uid]?.let { return it }
         val pkg = packageName ?: resolvePackageForUid(uid) ?: return "UID $uid"
+        if (pkg.startsWith("uid:")) return "רכיב מערכת ($pkg)"
         val label = runCatching {
             val info = packageManager.getApplicationInfo(pkg, 0)
             info.loadLabel(packageManager).toString()
@@ -184,10 +236,39 @@ class FirewallRepository(
         }
     }
 
+    suspend fun applyActionToAllSystemApps(action: AppRuleAction) = withContext(Dispatchers.IO) {
+        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
+        settingsRepository.setDefaultSystemAppAction(safe)
+        val systemApps = _installedApps.value.filter { it.isSystemApp }
+        for (app in systemApps) {
+            val current = getOrCreateRule(app.packageName)
+            dao.upsertAppRule(
+                current.copy(
+                    defaultAction = safe,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) = withContext(Dispatchers.IO) {
+        val safe = if (defaultAction == AppRuleAction.INHERIT) AppRuleAction.ALLOW else defaultAction
+        settingsRepository.setDefaultSystemAppAction(safe)
+        val systemApps = _installedApps.value.filter { it.isSystemApp }
+        for (app in systemApps) {
+            dao.deleteAppRule(app.packageName)
+        }
+    }
+
     private fun getOrCreateRule(packageName: String): AppRuleEntity {
-        return latestAppRulesMap[packageName] ?: AppRuleEntity(
+        val existing = latestAppRulesMap[packageName]
+        if (existing != null) return existing
+        val isSystem = _installedApps.value.firstOrNull { it.packageName == packageName }?.isSystemApp == true ||
+            packageName.startsWith("uid:")
+        val settings = ruleEvaluator.getCurrentSettings()
+        return AppRuleEntity(
             packageName = packageName,
-            defaultAction = ruleEvaluator.getCurrentSettings().defaultNewAppAction
+            defaultAction = if (isSystem) settings.defaultSystemAppAction else settings.defaultNewAppAction
         )
     }
 
@@ -199,15 +280,19 @@ class FirewallRepository(
     ): Boolean {
         val normalized = RuleEvaluator.normalizeDomain(rawPattern)
         if (normalized.isEmpty()) return false
+        val targetPkg = packageName?.takeIf { it.isNotBlank() }
         dao.insertDomainRule(
             DomainRuleEntity(
                 pattern = normalized,
                 listType = listType,
                 scope = scope,
-                packageName = packageName?.takeIf { it.isNotBlank() },
+                packageName = targetPkg,
                 enabled = true
             )
         )
+        if (targetPkg != null) {
+            ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
+        }
         return true
     }
 
@@ -217,6 +302,7 @@ class FirewallRepository(
         scope: ConditionScope = ConditionScope.ALWAYS,
         packageName: String? = null
     ): Int {
+        val targetPkg = packageName?.takeIf { it.isNotBlank() }
         val rules = rawLines.lines()
             .map { RuleEvaluator.normalizeDomain(it) }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
@@ -226,14 +312,50 @@ class FirewallRepository(
                     pattern = pattern,
                     listType = listType,
                     scope = scope,
-                    packageName = packageName?.takeIf { it.isNotBlank() },
+                    packageName = targetPkg,
                     enabled = true
                 )
             }
         if (rules.isNotEmpty()) {
             dao.insertDomainRules(rules)
+            if (targetPkg != null) {
+                ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
+            }
         }
         return rules.size
+    }
+
+    private suspend fun ensureAppReadyForPersonalDomainFilter(
+        packageName: String,
+        addedListType: DomainListType
+    ) = withContext(Dispatchers.IO) {
+        val current = getOrCreateRule(packageName)
+        val globalMode = ruleEvaluator.getCurrentSettings().globalDomainMode
+        val desiredMode = when {
+            current.domainFilterMode != DomainFilterMode.USE_GLOBAL -> current.domainFilterMode
+            addedListType == DomainListType.BLACKLIST && globalMode == DomainFilterMode.WHITELIST_ONLY ->
+                DomainFilterMode.BLACKLIST_ONLY
+            addedListType == DomainListType.WHITELIST && globalMode == DomainFilterMode.BLACKLIST_ONLY ->
+                DomainFilterMode.WHITELIST_ONLY
+            else -> current.domainFilterMode
+        }
+        val desiredDefaultAction = if (current.defaultAction == AppRuleAction.ALLOW || current.defaultAction == AppRuleAction.INHERIT) {
+            AppRuleAction.DOMAIN_FILTER
+        } else {
+            current.defaultAction
+        }
+        if (current !in latestAppRulesMap.values ||
+            desiredDefaultAction != current.defaultAction ||
+            desiredMode != current.domainFilterMode
+        ) {
+            dao.upsertAppRule(
+                current.copy(
+                    defaultAction = desiredDefaultAction,
+                    domainFilterMode = desiredMode,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) {

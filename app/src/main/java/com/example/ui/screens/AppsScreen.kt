@@ -28,9 +28,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +70,7 @@ import com.example.ui.components.hebrewLabel
 
 private enum class AppFilterTab(val label: String) {
     ALL("הכל"),
+    SYSTEM("אפליקציות מערכת"),
     BLOCKED("חסומות"),
     DOMAIN_FILTER("סינון כתובות"),
     CUSTOM("תנאים מיוחדים")
@@ -91,6 +94,8 @@ fun AppsScreen(
     onAddAppDomainRule: (String, DomainListType, ConditionScope, String) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
     onToggleShowSystemApps: (Boolean) -> Unit,
+    onApplyActionToAllSystemApps: (AppRuleAction) -> Unit,
+    onResetSystemAppsToDefault: (AppRuleAction) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -99,7 +104,11 @@ fun AppsScreen(
 
     val filteredApps = remember(state.apps, searchQuery, selectedTab, state.settings.showSystemApps) {
         state.apps.filter { item ->
-            if (!state.settings.showSystemApps && item.app.isSystemApp) return@filter false
+            if (selectedTab == AppFilterTab.SYSTEM) {
+                if (!item.app.isSystemApp) return@filter false
+            } else if (!state.settings.showSystemApps && item.app.isSystemApp) {
+                return@filter false
+            }
             if (searchQuery.isNotBlank()) {
                 val q = searchQuery.trim().lowercase()
                 val matchesText = item.app.label.lowercase().contains(q) ||
@@ -107,7 +116,7 @@ fun AppsScreen(
                 if (!matchesText) return@filter false
             }
             when (selectedTab) {
-                AppFilterTab.ALL -> true
+                AppFilterTab.ALL, AppFilterTab.SYSTEM -> true
                 AppFilterTab.BLOCKED -> item.effectiveActionNow == AppRuleAction.BLOCK
                 AppFilterTab.DOMAIN_FILTER -> item.effectiveActionNow == AppRuleAction.DOMAIN_FILTER
                 AppFilterTab.CUSTOM -> {
@@ -168,12 +177,76 @@ fun AppsScreen(
                         modifier = Modifier.testTag("app_filter_chip_${tab.name.lowercase()}")
                     )
                 }
-                FilterChip(
-                    selected = state.settings.showSystemApps,
-                    onClick = { onToggleShowSystemApps(!state.settings.showSystemApps) },
-                    label = { Text("מערכת") },
-                    modifier = Modifier.testTag("app_filter_chip_system")
-                )
+                if (selectedTab != AppFilterTab.SYSTEM) {
+                    FilterChip(
+                        selected = state.settings.showSystemApps,
+                        onClick = { onToggleShowSystemApps(!state.settings.showSystemApps) },
+                        label = { Text("הצג מערכת") },
+                        modifier = Modifier.testTag("app_filter_chip_system")
+                    )
+                }
+            }
+
+            if (selectedTab == AppFilterTab.SYSTEM) {
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "שליטה מהירה בכל אפליקציות המערכת (או הגדר כל אפליקציה למטה בנפרד):",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { onApplyActionToAllSystemApps(AppRuleAction.ALLOW) },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.primary
+                                ),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .testTag("system_allow_all_btn")
+                            ) {
+                                Text("הכל פתוח", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                            }
+                            FilledTonalButton(
+                                onClick = { onApplyActionToAllSystemApps(AppRuleAction.BLOCK) },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .testTag("system_block_all_btn")
+                            ) {
+                                Text("הכל סגור", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                            }
+                            FilledTonalButton(
+                                onClick = { onResetSystemAppsToDefault(state.settings.defaultSystemAppAction) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 44.dp)
+                                    .testTag("system_reset_all_btn")
+                            ) {
+                                Text("אפס חריגים", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
             }
 
             if (filteredApps.isEmpty()) {
@@ -194,9 +267,13 @@ fun AppsScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(filteredApps, key = { it.app.packageName }) { item ->
+                        val perAppCount = state.domainRules.count {
+                            it.packageName == item.app.packageName && it.enabled
+                        }
                         AppRuleRowCard(
                             item = item,
                             icon = getAppIcon(item.app.packageName),
+                            perAppDomainsCount = perAppCount,
                             onQuickAction = { action ->
                                 onSetAppDefaultAction(item.app.packageName, action)
                             },
@@ -233,6 +310,7 @@ fun AppsScreen(
 private fun AppRuleRowCard(
     item: AppWithRule,
     icon: Drawable?,
+    perAppDomainsCount: Int,
     onQuickAction: (AppRuleAction) -> Unit,
     onOpenDetail: () -> Unit
 ) {
@@ -262,19 +340,43 @@ private fun AppRuleRowCard(
             ) {
                 AppIconImage(drawable = icon, contentDescription = item.app.label, size = 38.dp)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.app.label,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = item.app.packageName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = item.app.label,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (item.app.isSystemApp) {
+                            StatusPill(
+                                text = "מערכת",
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = item.app.packageName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (perAppDomainsCount > 0) {
+                            StatusPill(
+                                text = "$perAppDomainsCount כתובות",
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
                 }
                 StatusPill(
                     text = item.effectiveActionNow.hebrewLabel(),
@@ -287,7 +389,7 @@ private fun AppRuleRowCard(
                     Icon(
                         imageVector = Icons.Default.Tune,
                         contentDescription = "כללים לפי רשת עבור ${item.app.label}",
-                        tint = if (hasOverrides) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (hasOverrides || perAppDomainsCount > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -323,7 +425,8 @@ private fun AppRuleDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val rule = item.rule ?: AppRuleEntity(packageName = item.app.packageName)
     var newDomainText by remember { mutableStateOf("") }
-    var newListType by remember { mutableStateOf(DomainListType.WHITELIST) }
+    var newListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
+    var newScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -399,7 +502,12 @@ private fun AppRuleDetailSheet(
                 }
             }
 
-            Text("כתובות ייעודיות לאפליקציה:", style = MaterialTheme.typography.titleMedium)
+            Text("חסימת/התרת כתובות אישית לאפליקציה זו:", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "כתובת שתוסיף כאן תחסם או תותר אך ורק עבור ${item.app.label}. הוספת כתובת תפעיל אוטומטית מצב 'סינון כתובות' לאפליקציה.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -408,14 +516,16 @@ private fun AppRuleDetailSheet(
                 OutlinedTextField(
                     value = newDomainText,
                     onValueChange = { newDomainText = it },
-                    placeholder = { Text("למשל: api.whatsapp.com") },
+                    placeholder = { Text("למשל: ads.example.com") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("per_app_domain_input")
                 )
                 IconButton(
                     onClick = {
                         if (newDomainText.isNotBlank()) {
-                            onAddDomain(newDomainText, newListType, ConditionScope.ALWAYS)
+                            onAddDomain(newDomainText, newListType, newScope)
                             newDomainText = ""
                         }
                     },
@@ -423,6 +533,7 @@ private fun AppRuleDetailSheet(
                         .size(48.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.primaryContainer)
+                        .testTag("per_app_domain_add_btn")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Add,
@@ -434,15 +545,30 @@ private fun AppRuleDetailSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
-                    selected = newListType == DomainListType.WHITELIST,
-                    onClick = { newListType = DomainListType.WHITELIST },
-                    label = { Text("רשימה לבנה") }
-                )
-                FilterChip(
                     selected = newListType == DomainListType.BLACKLIST,
                     onClick = { newListType = DomainListType.BLACKLIST },
-                    label = { Text("רשימה שחורה") }
+                    label = { Text("חסום כתובת (שחורה)") }
                 )
+                FilterChip(
+                    selected = newListType == DomainListType.WHITELIST,
+                    onClick = { newListType = DomainListType.WHITELIST },
+                    label = { Text("התר כתובת (לבנה)") }
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ConditionScope.entries.forEach { scope ->
+                    FilterChip(
+                        selected = newScope == scope,
+                        onClick = { newScope = scope },
+                        label = { Text(scope.hebrewLabel()) }
+                    )
+                }
             }
 
             appDomainRules.forEach { dr ->
@@ -458,7 +584,7 @@ private fun AppRuleDetailSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(dr.pattern, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                         Text(
-                            if (dr.listType == DomainListType.WHITELIST) "רשימה לבנה" else "רשימה שחורה",
+                            "${if (dr.listType == DomainListType.WHITELIST) "מותר (לבנה)" else "חסום (שחורה)"} · ${dr.scope.hebrewLabel()}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (dr.listType == DomainListType.WHITELIST) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                         )

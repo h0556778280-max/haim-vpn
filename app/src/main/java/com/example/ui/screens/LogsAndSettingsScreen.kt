@@ -224,38 +224,62 @@ fun LogsAndSettingsScreen(
             onDismissRequest = { selectedLog = null },
             title = { Text(log.appLabel) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("יעד: $host:${log.destinationPort}", style = MaterialTheme.typography.labelSmall)
                     Text("פרוטוקול: ${log.protocol} · ${log.transport.hebrewLabel()} · ${log.provider.hebrewLabel()}", style = MaterialTheme.typography.bodySmall)
                     Text("סיבה: ${log.reason}", style = MaterialTheme.typography.bodySmall)
+                    if (!log.domain.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    onAddDomainRule(log.domain, DomainListType.BLACKLIST, ConditionScope.ALWAYS, log.packageName)
+                                    selectedLog = null
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("חסום לאפליקציה", maxLines = 1)
+                            }
+                            Button(
+                                onClick = {
+                                    onAddDomainRule(log.domain, DomainListType.WHITELIST, ConditionScope.ALWAYS, log.packageName)
+                                    selectedLog = null
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("התר לאפליקציה", maxLines = 1)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    onAddDomainRule(log.domain, DomainListType.BLACKLIST, ConditionScope.ALWAYS, null)
+                                    selectedLog = null
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("חסום גלובלית", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onAddDomainRule(log.domain, DomainListType.WHITELIST, ConditionScope.ALWAYS, null)
+                                    selectedLog = null
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("התר גלובלית", maxLines = 1)
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                if (!log.domain.isNullOrBlank()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                onAddDomainRule(log.domain, DomainListType.WHITELIST, ConditionScope.ALWAYS, null)
-                                selectedLog = null
-                            }
-                        ) {
-                            Text("רשימה לבנה")
-                        }
-                        Button(
-                            onClick = {
-                                onAddDomainRule(log.domain, DomainListType.BLACKLIST, ConditionScope.ALWAYS, null)
-                                selectedLog = null
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Text("חסום כתובת")
-                        }
-                    }
-                } else {
-                    TextButton(onClick = { selectedLog = null }) { Text("סגור") }
-                }
-            },
-            dismissButton = {
                 TextButton(onClick = { selectedLog = null }) { Text("סגור") }
             }
         )
