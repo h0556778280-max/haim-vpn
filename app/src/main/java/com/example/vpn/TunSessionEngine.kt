@@ -5,9 +5,11 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.example.data.db.ConnectionLogEntity
+import com.example.data.model.AppRuleAction
 import com.example.data.model.VpnStats
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -151,6 +153,7 @@ class TunSessionEngine(
     ) {
         var bytesSentFromServer: Long = 0L
         var lastAckedByClient: Long = serverSeq
+        var sniBuffer: ByteArrayOutputStream? = null
     }
 
     private class UdpSession(
@@ -385,14 +388,19 @@ class TunSessionEngine(
                 networkContext = netCtx
             )
 
-            if (eval.verdict == FlowVerdict.BLOCK) {
+            val isHttpOrTlsPort = pkt.dstPort == 443 || pkt.dstPort == 80
+            val deferForPortInspection = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER && isHttpOrTlsPort
+
+            if (eval.verdict == FlowVerdict.BLOCK && !deferForPortInspection) {
                 blockedPackets.incrementAndGet()
                 sendTcpReset(pkt)
                 recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, false, eval.reason, netCtx)
                 return
             }
 
-            val deferSni = eval.verdict == FlowVerdict.DEFER_FOR_SNI
+            // Always inspect actual TLS SNI / HTTP Host for DOMAIN_FILTER sessions on 80/443
+            // so shared CDN IPs cannot spoof or bypass per-domain rules.
+            val deferSni = eval.verdict == FlowVerdict.DEFER_FOR_SNI || deferForPortInspection
             val channel = try {
                 SocketChannel.open().apply {
                     configureBlocking(false)
@@ -455,18 +463,43 @@ class TunSessionEngine(
         if (pkt.payloadLength > 0) {
             // Check sequence number to ignore retransmissions cleanly
             if (pkt.tcpSeq == existing.clientNextSeq) {
-                if (existing.deferredSniCheck) {
-                    existing.deferredSniCheck = false
-                    val extractedHost = when (pkt.dstPort) {
-                        443 -> PacketParser.extractTlsSni(rawData, pkt.payloadOffset, pkt.payloadLength)
-                        80 -> PacketParser.extractHttpHost(rawData, pkt.payloadOffset, pkt.payloadLength)
-                        else -> PacketParser.extractTlsSni(rawData, pkt.payloadOffset, pkt.payloadLength)
-                            ?: PacketParser.extractHttpHost(rawData, pkt.payloadOffset, pkt.payloadLength)
-                    } ?: existing.domain
+                existing.clientNextSeq = (existing.clientNextSeq + pkt.payloadLength) and 0xFFFFFFFFL
+                bytesForwarded.addAndGet(pkt.payloadLength.toLong())
 
-                    if (extractedHost != null) {
+                val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
+                existing.outboundQueue.addLast(buf)
+
+                if (existing.deferredSniCheck) {
+                    val inspectBuf = existing.sniBuffer ?: ByteArrayOutputStream(2048).also { existing.sniBuffer = it }
+                    val remainingCap = (8192 - inspectBuf.size()).coerceAtLeast(0)
+                    if (remainingCap > 0) {
+                        inspectBuf.write(rawData, pkt.payloadOffset, minOf(pkt.payloadLength, remainingCap))
+                    }
+                    val accumulated = inspectBuf.toByteArray()
+
+                    var extractedHost = when (pkt.dstPort) {
+                        443 -> PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                        80 -> PacketParser.extractHttpHost(accumulated, 0, accumulated.size)
+                        else -> PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                            ?: PacketParser.extractHttpHost(accumulated, 0, accumulated.size)
+                    }
+
+                    val needMoreBytes = extractedHost == null && isIncompleteTlsOrHttpHeader(accumulated)
+                    if (needMoreBytes) {
+                        // ACK current fragment so client sends remaining ClientHello/HTTP bytes,
+                        // while holding outboundQueue from reaching the upstream server.
+                        sendTcpAck(existing)
+                        return
+                    }
+
+                    existing.deferredSniCheck = false
+                    existing.sniBuffer = null
+                    if (extractedHost == null) {
+                        extractedHost = existing.domain
+                    } else {
                         existing.domain = extractedHost
                     }
+
                     val netCtx = networkDetector.getCurrentContext()
                     val eval = repository.ruleEvaluator.evaluate(
                         packageName = existing.packageName,
@@ -495,13 +528,8 @@ class TunSessionEngine(
                     allowedPackets.incrementAndGet()
                 }
 
-                existing.clientNextSeq = (existing.clientNextSeq + pkt.payloadLength) and 0xFFFFFFFFL
-                bytesForwarded.addAndGet(pkt.payloadLength.toLong())
-
-                val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
-                existing.outboundQueue.addLast(buf)
                 val sk = existing.selectionKey
-                if (sk != null && sk.isValid && existing.state != TcpState.CONNECTING) {
+                if (sk != null && sk.isValid && !existing.deferredSniCheck && existing.state != TcpState.CONNECTING) {
                     sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
                 }
 
@@ -556,7 +584,7 @@ class TunSessionEngine(
                     enqueueTunWrite(synAck)
 
                     var ops = SelectionKey.OP_READ
-                    if (session.outboundQueue.isNotEmpty()) {
+                    if (!session.deferredSniCheck && session.outboundQueue.isNotEmpty()) {
                         ops = ops or SelectionKey.OP_WRITE
                     }
                     sk.interestOps(ops)
@@ -670,7 +698,12 @@ class TunSessionEngine(
             networkContext = netCtx
         )
 
-        if (eval.verdict == FlowVerdict.BLOCK) {
+        // For apps under DOMAIN_FILTER, block QUIC (UDP 443) so HTTP/3 cleanly falls back
+        // to TLS over TCP 443 where exact SNI inspection can verify every domain without leaks.
+        val blockQuicForDomainFilter = !isDns && pkt.dstPort == 443 &&
+            eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER
+
+        if (eval.verdict == FlowVerdict.BLOCK || blockQuicForDomainFilter) {
             blockedPackets.incrementAndGet()
             if (isDns) {
                 val refusedPayload = PacketParser.buildDnsRefusedPayload(
@@ -688,9 +721,14 @@ class TunSessionEngine(
                     enqueueTunWrite(dnsReply)
                 }
             }
+            val reason = if (blockQuicForDomainFilter && eval.verdict != FlowVerdict.BLOCK) {
+                "סינון כתובות: העברת QUIC (UDP 443) ל-TLS"
+            } else {
+                eval.reason
+            }
             recordLog(
                 uid, pkg, label, dstIpStr, pkt.dstPort,
-                if (isDns) "DNS" else "UDP", domain, false, eval.reason, netCtx
+                if (isDns) "DNS" else "UDP", domain, false, reason, netCtx
             )
             return
         }
@@ -983,5 +1021,30 @@ class TunSessionEngine(
         if (batch.isNotEmpty()) {
             repository.insertLogs(batch)
         }
+    }
+
+    private fun isIncompleteTlsOrHttpHeader(bytes: ByteArray): Boolean {
+        if (bytes.size >= 8192) return false
+        // Fragmented TLS ClientHello (e.g., Post-Quantum ML-KEM ClientHello > 1440 bytes)
+        if (bytes.size >= 6 &&
+            (bytes[0].toInt() and 0xFF) == 0x16 &&
+            (bytes[1].toInt() and 0xFF) == 0x03 &&
+            (bytes[5].toInt() and 0xFF) == 0x01
+        ) {
+            val recordLen = ((bytes[3].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF)
+            return bytes.size < 5 + recordLen
+        }
+        // Fragmented HTTP request headers
+        if (bytes.size < 2048) {
+            val head = String(bytes, 0, minOf(bytes.size, 8), Charsets.US_ASCII)
+            if (head.startsWith("GET ") || head.startsWith("POST ") ||
+                head.startsWith("HEAD ") || head.startsWith("PUT ") ||
+                head.startsWith("CONNECT ") || head.startsWith("OPTIONS ")
+            ) {
+                val text = String(bytes, Charsets.US_ASCII)
+                return !text.contains("\r\n\r\n") && !text.contains("\n\n")
+            }
+        }
+        return false
     }
 }
