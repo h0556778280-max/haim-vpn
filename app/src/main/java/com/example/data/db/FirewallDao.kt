@@ -11,6 +11,9 @@ interface FirewallDao {
     @Query("SELECT * FROM app_rules ORDER BY packageName ASC")
     fun observeAllAppRules(): Flow<List<AppRuleEntity>>
 
+    @Query("SELECT * FROM app_rules ORDER BY packageName ASC")
+    fun getAllAppRulesSync(): List<AppRuleEntity>
+
     @Query("SELECT * FROM app_rules WHERE packageName = :packageName LIMIT 1")
     fun observeAppRule(packageName: String): Flow<AppRuleEntity?>
 
@@ -22,6 +25,9 @@ interface FirewallDao {
 
     @Query("SELECT * FROM domain_rules ORDER BY createdAt DESC")
     fun observeAllDomainRules(): Flow<List<DomainRuleEntity>>
+
+    @Query("SELECT * FROM domain_rules ORDER BY createdAt DESC")
+    fun getAllDomainRulesSync(): List<DomainRuleEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertDomainRule(rule: DomainRuleEntity): Long
@@ -40,6 +46,9 @@ interface FirewallDao {
 
     @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")
     fun observeRecentLogs(limit: Int = 250): Flow<List<ConnectionLogEntity>>
+
+    @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")
+    fun getRecentLogsSync(limit: Int = 250): List<ConnectionLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertLogs(logs: List<ConnectionLogEntity>)

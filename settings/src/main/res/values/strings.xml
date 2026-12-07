@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">הגדרות חומה</string>
+    <string name="nav_dashboard">ראשי</string>
+    <string name="nav_apps">אפליקציות</string>
+    <string name="nav_domains">כתובות</string>
+    <string name="nav_logs">יומן</string>
+</resources>

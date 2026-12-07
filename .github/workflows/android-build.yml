@@ -1,4 +1,4 @@
-name: Build Android Release APK
+name: Build Android Release APKs
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    name: Test & Build Release APK
+    name: Test & Build VPN + Settings APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -53,7 +53,7 @@ jobs:
             echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            echo "No release signing secrets found; generating ephemeral release keystore (alias: upload)."
+            echo "No release signing secrets found; generating shared ephemeral release keystore (alias: upload)."
             EPHEMERAL_PASS="netwall-ci-release"
             keytool -genkeypair -v \
               -keystore my-upload-key.jks \
@@ -74,22 +74,30 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon
+      - name: Build Release APKs (VPN + Settings)
+        run: ./gradlew :app:assembleRelease :settings:assembleRelease --no-daemon
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build Debug APKs (VPN + Settings)
+        run: ./gradlew :app:assembleDebug :settings:assembleDebug --no-daemon
 
-      - name: Upload Release APK artifact
+      - name: Collect APKs
+        run: |
+          mkdir -p dist/release dist/debug
+          cp app/build/outputs/apk/release/*.apk dist/release/
+          cp settings/build/outputs/apk/release/*.apk dist/release/
+          cp app/build/outputs/apk/debug/*.apk dist/debug/
+          cp settings/build/outputs/apk/debug/*.apk dist/debug/
+
+      - name: Upload Release APKs (VPN + Settings)
         uses: actions/upload-artifact@v4
         with:
-          name: netwall-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: netwall-release-apks
+          path: dist/release/*.apk
           if-no-files-found: error
 
-      - name: Upload Debug APK artifact
+      - name: Upload Debug APKs (VPN + Settings)
         uses: actions/upload-artifact@v4
         with:
-          name: netwall-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: netwall-debug-apks
+          path: dist/debug/*.apk
           if-no-files-found: error

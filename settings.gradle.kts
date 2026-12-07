@@ -24,4 +24,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "NetWall"
 
-include(":app")
+include(":app", ":settings")

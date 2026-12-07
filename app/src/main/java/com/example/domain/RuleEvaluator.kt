@@ -6,6 +6,7 @@ import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
 import com.example.data.model.NetworkContext
 import com.example.data.model.NetworkTransport
@@ -91,7 +92,7 @@ class RuleEvaluator(private val ownPackageName: String) {
         } else {
             snap.settings.defaultNewAppAction
         }
-        val resolvedFallback = if (fallbackAction == AppRuleAction.INHERIT) AppRuleAction.ALLOW else fallbackAction
+        val resolvedFallback = if (fallbackAction == AppRuleAction.INHERIT) AppRuleAction.BLOCK else fallbackAction
 
         val rule = if (packageName != null) snap.appRules[packageName] else null
         if (rule == null) {
@@ -190,8 +191,9 @@ class RuleEvaluator(private val ownPackageName: String) {
                     scopeMatches(it.scope, networkContext)
                 }
 
+                val matchMode = snap.settings.domainMatchMode
                 val matchedBlacklist = allApplicable.firstOrNull {
-                    it.listType == DomainListType.BLACKLIST && domainMatches(normalizedDomain, it.pattern)
+                    it.listType == DomainListType.BLACKLIST && domainMatches(normalizedDomain, it.pattern, matchMode)
                 }
                 if (matchedBlacklist != null) {
                     return EvaluationResult(
@@ -203,7 +205,7 @@ class RuleEvaluator(private val ownPackageName: String) {
 
                 if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
                     val matchedWhitelist = allApplicable.firstOrNull {
-                        it.listType == DomainListType.WHITELIST && domainMatches(normalizedDomain, it.pattern)
+                        it.listType == DomainListType.WHITELIST && domainMatches(normalizedDomain, it.pattern, matchMode)
                     }
                     return if (matchedWhitelist != null) {
                         EvaluationResult(
@@ -270,14 +272,21 @@ class RuleEvaluator(private val ownPackageName: String) {
             return s.trimEnd('.')
         }
 
-        fun domainMatches(host: String, rawPattern: String): Boolean {
+        fun domainMatches(
+            host: String,
+            rawPattern: String,
+            matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE
+        ): Boolean {
             val pattern = normalizeDomain(rawPattern)
             if (pattern.isEmpty() || host.isEmpty()) return false
             return if (pattern.startsWith("*.")) {
                 val base = pattern.removePrefix("*.")
                 host == base || host.endsWith(".$base")
             } else {
-                host == pattern || host.endsWith(".$pattern")
+                when (matchMode) {
+                    DomainMatchMode.FLEXIBLE -> host == pattern || host.endsWith(".$pattern")
+                    DomainMatchMode.EXACT -> host == pattern
+                }
             }
         }
     }

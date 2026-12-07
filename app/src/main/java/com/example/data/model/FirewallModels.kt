@@ -40,6 +40,17 @@ enum class DomainListType {
     BLACKLIST
 }
 
+enum class DomainMatchMode {
+    FLEXIBLE,
+    EXACT
+}
+
+enum class LogGroupingMode {
+    FLEXIBLE,
+    EXACT,
+    NONE
+}
+
 data class NetworkContext(
     val transport: NetworkTransport = NetworkTransport.UNKNOWN,
     val provider: FilterProvider = FilterProvider.UNKNOWN,

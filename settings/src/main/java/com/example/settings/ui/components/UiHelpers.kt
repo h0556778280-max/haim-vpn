@@ -1,4 +1,4 @@
-package com.example.ui.components
+package com.example.settings.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -34,11 +34,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.data.model.AppRuleAction
-import com.example.data.model.ConditionScope
-import com.example.data.model.DomainFilterMode
-import com.example.data.model.FilterProvider
-import com.example.data.model.NetworkTransport
+import com.example.settings.model.AppRuleAction
+import com.example.settings.model.ConditionScope
+import com.example.settings.model.DomainFilterMode
+import com.example.settings.model.FilterProvider
+import com.example.settings.model.NetworkTransport
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale

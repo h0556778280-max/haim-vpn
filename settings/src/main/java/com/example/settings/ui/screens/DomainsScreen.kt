@@ -1,4 +1,4 @@
-package com.example.ui.screens
+package com.example.settings.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,10 +21,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material3.AlertDialog
@@ -54,13 +54,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.data.db.DomainRuleEntity
-import com.example.data.model.ConditionScope
-import com.example.data.model.DomainListType
-import com.example.data.model.InstalledAppInfo
-import com.example.ui.FirewallUiState
-import com.example.ui.components.StatusPill
-import com.example.ui.components.hebrewLabel
+import com.example.settings.model.ConditionScope
+import com.example.settings.model.DomainListType
+import com.example.settings.model.DomainMatchMode
+import com.example.settings.model.DomainRuleEntity
+import com.example.settings.model.InstalledAppInfo
+import com.example.settings.ui.FirewallUiState
+import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.hebrewLabel
 
 @Composable
 fun DomainsScreen(
@@ -69,11 +70,12 @@ fun DomainsScreen(
     onAddDomainsBulk: (String, DomainListType, ConditionScope, String?) -> Unit,
     onToggleDomainRule: (Long, Boolean) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
+    onSetDomainMatchMode: (DomainMatchMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var selectedScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
-    var selectedTargetPkg by remember { mutableStateOf<String?>(null) } // null = Global
+    var selectedTargetPkg by remember { mutableStateOf<String?>(null) }
     var showAppPicker by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
     var showBulkDialog by remember { mutableStateOf(false) }
@@ -105,7 +107,6 @@ fun DomainsScreen(
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Blacklist vs Whitelist Switcher
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -149,7 +150,75 @@ fun DomainsScreen(
                 }
             }
 
-            // Target App Picker button (Global vs specific app Z / S)
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val isFlex = state.settings.domainMatchMode == DomainMatchMode.FLEXIBLE
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onSetDomainMatchMode(DomainMatchMode.FLEXIBLE) },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (isFlex) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                contentColor = if (isFlex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("domain_match_flexible")
+                        ) {
+                            Text(
+                                text = "סינון דומיין גמיש",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (isFlex) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { onSetDomainMatchMode(DomainMatchMode.EXACT) },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (!isFlex) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                contentColor = if (!isFlex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("domain_match_exact")
+                        ) {
+                            Text(
+                                text = "סינון דומיין מדויק",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (!isFlex) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (isFlex) {
+                            "מצב גמיש: כלל על H.S כולל אוטומטית גם תתי־דומיינים כמו A.H.S"
+                        } else {
+                            "מצב מדויק: כלל על H.S חל על H.S בלבד ואינו כולל את A.H.S"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             OutlinedButton(
                 onClick = { showAppPicker = true },
                 shape = RoundedCornerShape(12.dp),
@@ -167,7 +236,6 @@ fun DomainsScreen(
                 )
             }
 
-            // Add domain input + bulk button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -211,14 +279,13 @@ fun DomainsScreen(
                         .testTag("bulk_import_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.PlaylistAdd,
+                        imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
                         contentDescription = "ייבוא רשימת כתובות",
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
 
-            // Condition scope selector chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

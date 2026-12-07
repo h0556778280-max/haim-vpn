@@ -9,7 +9,7 @@ import com.example.data.model.DomainFilterMode
 data class AppRuleEntity(
     @PrimaryKey
     val packageName: String,
-    val defaultAction: AppRuleAction = AppRuleAction.ALLOW,
+    val defaultAction: AppRuleAction = AppRuleAction.BLOCK,
     val wifiAction: AppRuleAction = AppRuleAction.INHERIT,
     val cellularAction: AppRuleAction = AppRuleAction.INHERIT,
     val netfreeAction: AppRuleAction = AppRuleAction.INHERIT,

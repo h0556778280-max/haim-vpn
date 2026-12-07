@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.example.data.db.ConnectionLogEntity
 import com.example.data.model.AppRuleAction
+import com.example.data.model.LogGroupingMode
 import com.example.data.model.VpnStats
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
@@ -986,12 +987,15 @@ class TunSessionEngine(
         reason: String,
         netCtx: com.example.data.model.NetworkContext
     ) {
-        if (!repository.ruleEvaluator.getCurrentSettings().loggingEnabled) return
+        val settings = repository.ruleEvaluator.getCurrentSettings()
+        if (!settings.loggingEnabled) return
         val now = System.currentTimeMillis()
-        val dedupKey = "${packageName ?: uid}|${domain ?: dstIp}|$dstPort|$allowed"
-        val prev = recentLogKeys[dedupKey]
-        if (prev != null && now - prev < 5_000L) return
-        recentLogKeys[dedupKey] = now
+        if (settings.logGroupingMode != LogGroupingMode.NONE) {
+            val dedupKey = "${packageName ?: uid}|${domain ?: dstIp}|$dstPort|$allowed"
+            val prev = recentLogKeys[dedupKey]
+            if (prev != null && now - prev < 5_000L) return
+            recentLogKeys[dedupKey] = now
+        }
 
         logBuffer.offer(
             ConnectionLogEntity(

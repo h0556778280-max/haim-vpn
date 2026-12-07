@@ -1,4 +1,4 @@
-package com.example.ui.screens
+package com.example.settings.ui.screens
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
@@ -21,14 +21,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Button
@@ -57,20 +58,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.data.model.AppRuleAction
-import com.example.data.model.DomainFilterMode
-import com.example.data.model.FilterProvider
-import com.example.data.model.NetworkTransport
-import com.example.ui.FirewallUiState
-import com.example.ui.components.CompactActionSelector
-import com.example.ui.components.StatusPill
-import com.example.ui.components.formatBytesCompact
-import com.example.ui.components.hebrewLabel
+import com.example.settings.model.AppRuleAction
+import com.example.settings.model.ConnectionState
+import com.example.settings.model.DomainFilterMode
+import com.example.settings.model.FilterProvider
+import com.example.settings.model.NetworkTransport
+import com.example.settings.ui.FirewallUiState
+import com.example.settings.ui.components.CompactActionSelector
+import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.formatBytesCompact
+import com.example.settings.ui.components.hebrewLabel
 
 @Composable
 fun DashboardScreen(
     state: FirewallUiState,
-    onToggleVpn: (Boolean) -> Unit,
+    onOpenVpnApp: () -> Unit,
+    onRetryConnection: () -> Unit,
     onProbeNetwork: () -> Unit,
     onOpenVpnSystemSettings: () -> Unit,
     onSetDefaultNewAppAction: (AppRuleAction) -> Unit,
@@ -96,7 +99,57 @@ fun DashboardScreen(
             modifier = Modifier.widthIn(max = 600.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. Hero VPN Shield Card
+            if (state.connectionState != ConnectionState.CONNECTED) {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                text = when (state.connectionState) {
+                                    ConnectionState.CONNECTING -> "מתחבר לאפליקציית ה-VPN..."
+                                    ConnectionState.VPN_APP_MISSING -> "אפליקציית ה-VPN אינה מותקנת"
+                                    ConnectionState.SIGNATURE_MISMATCH -> "אי התאמת חתימה מול אפליקציית ה-VPN"
+                                    else -> "שגיאה בחיבור למנוע ה-VPN"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        state.connectionError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        Button(
+                            onClick = onRetryConnection,
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("בדוק חיבור מחדש")
+                        }
+                    }
+                }
+            }
+
+            // 1. Live VPN Status Card (controls stay in the separate VPN APK)
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -148,14 +201,18 @@ fun DashboardScreen(
                                 }
                                 Column {
                                     Text(
-                                        text = if (vpnActive) "חומת האש פעילה" else "חומת האש כבויה",
+                                        text = if (vpnActive) "מנוע ה-VPN פעיל" else "מנוע ה-VPN כבוי",
                                         style = MaterialTheme.typography.titleLarge,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = if (vpnActive) "כל התעבורה עוברת דרך ה-VPN הבלעדי" else "הפעל כדי לסנן את כלל התעבורה",
+                                        text = if (vpnActive) {
+                                            "שינויים בכללים נאכפים מידית במנוע ה-VPN"
+                                        } else {
+                                            "להפעלת הסינון פתח את אפליקציית ה-VPN"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2
@@ -167,7 +224,6 @@ fun DashboardScreen(
                             }
                         }
 
-                        // Live Packet & Session Counters
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -184,7 +240,7 @@ fun DashboardScreen(
 
                         state.vpnStats.lastError?.let { err ->
                             Text(
-                                text = "שגיאה: $err",
+                                text = "שגיאה במנוע ה-VPN: $err",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -194,28 +250,25 @@ fun DashboardScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Button(
-                                onClick = { onToggleVpn(!vpnActive) },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (vpnActive) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primary,
-                                    contentColor = if (vpnActive) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimary
-                                ),
+                            FilledTonalButton(
+                                onClick = onOpenVpnApp,
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(vertical = 12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("vpn_toggle_button")
+                                    .testTag("open_vpn_app_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.PowerSettingsNew,
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.size(6.dp))
                                 Text(
-                                    text = if (vpnActive) "כבה VPN" else "הפעל VPN",
-                                    fontWeight = FontWeight.Bold
+                                    text = "פתח אפליקציית VPN",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
                                 )
                             }
 
@@ -335,9 +388,9 @@ fun DashboardScreen(
                         netCtx.netfreeCertInstalled && netCtx.etrogCertInstalled ->
                             "תעודות אבטחה במכשיר: נטפרי ואתרוג אמינות ✓"
                         netCtx.netfreeCertInstalled ->
-                            "תעודת נטפרי מותקנת ואמינה באפליקציה ✓"
+                            "תעודת נטפרי מותקנת ואמינה במנוע ה-VPN ✓"
                         netCtx.etrogCertInstalled ->
-                            "תעודת אתרוג/רימון מותקנת ואמינה באפליקציה ✓"
+                            "תעודת אתרוג/רימון מותקנת ואמינה במנוע ה-VPN ✓"
                         else ->
                             "תעודות סינון נטפרי/אתרוג: תמיכת תעודות משתמש פעילה (לא הותקנה תעודה במכשיר)"
                     }
@@ -351,7 +404,6 @@ fun DashboardScreen(
                         }
                     )
 
-                    // Manual Provider Override menu (helpful for quick testing or custom networks)
                     var menuExpanded by remember { mutableStateOf(false) }
                     Box {
                         OutlinedButton(
@@ -503,7 +555,7 @@ fun DashboardScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "מצב VPN בלעדי פעיל: כל האפליקציות (גם הפתוחות) עוברות דרך המנהרה כדי שתוכל להפעיל 'חסימת חיבורים ללא VPN' בהגדרות המכשיר בלי לנתק אפליקציות מורשות.",
+                            text = "מצב מופרד: אפליקציה זו שולטת בכל הכללים והסינון, ומנוע ה-VPN רץ באפליקציה נפרדת ומוגן בחתימה דיגיטלית.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

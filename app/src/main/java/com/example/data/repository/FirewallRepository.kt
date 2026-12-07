@@ -237,7 +237,7 @@ class FirewallRepository(
     }
 
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) = withContext(Dispatchers.IO) {
-        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
+        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
         settingsRepository.setDefaultSystemAppAction(safe)
         val systemApps = _installedApps.value.filter { it.isSystemApp }
         for (app in systemApps) {
@@ -252,7 +252,7 @@ class FirewallRepository(
     }
 
     suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) = withContext(Dispatchers.IO) {
-        val safe = if (defaultAction == AppRuleAction.INHERIT) AppRuleAction.ALLOW else defaultAction
+        val safe = if (defaultAction == AppRuleAction.INHERIT) AppRuleAction.BLOCK else defaultAction
         settingsRepository.setDefaultSystemAppAction(safe)
         val systemApps = _installedApps.value.filter { it.isSystemApp }
         for (app in systemApps) {
@@ -339,11 +339,7 @@ class FirewallRepository(
                 DomainFilterMode.WHITELIST_ONLY
             else -> current.domainFilterMode
         }
-        val desiredDefaultAction = if (current.defaultAction == AppRuleAction.ALLOW || current.defaultAction == AppRuleAction.INHERIT) {
-            AppRuleAction.DOMAIN_FILTER
-        } else {
-            current.defaultAction
-        }
+        val desiredDefaultAction = AppRuleAction.DOMAIN_FILTER
         if (current !in latestAppRulesMap.values ||
             desiredDefaultAction != current.defaultAction ||
             desiredMode != current.domainFilterMode
@@ -365,6 +361,12 @@ class FirewallRepository(
     suspend fun deleteDomainRule(id: Long) {
         dao.deleteDomainRule(id)
     }
+
+    fun getAllAppRulesSync(): List<AppRuleEntity> = dao.getAllAppRulesSync()
+
+    fun getAllDomainRulesSync(): List<DomainRuleEntity> = dao.getAllDomainRulesSync()
+
+    fun getRecentLogsSync(limit: Int = 250): List<ConnectionLogEntity> = dao.getRecentLogsSync(limit)
 
     suspend fun insertLogs(logs: List<ConnectionLogEntity>) {
         if (logs.isEmpty()) return

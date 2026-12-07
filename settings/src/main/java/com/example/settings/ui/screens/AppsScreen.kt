@@ -1,4 +1,4 @@
-package com.example.ui.screens
+package com.example.settings.ui.screens
 
 import android.graphics.drawable.Drawable
 import androidx.compose.foundation.background
@@ -54,19 +54,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.data.db.AppRuleEntity
-import com.example.data.db.DomainRuleEntity
-import com.example.data.model.AppRuleAction
-import com.example.data.model.ConditionScope
-import com.example.data.model.DomainFilterMode
-import com.example.data.model.DomainListType
-import com.example.ui.AppWithRule
-import com.example.ui.FirewallUiState
-import com.example.ui.components.AppIconImage
-import com.example.ui.components.CompactActionSelector
-import com.example.ui.components.StatusPill
-import com.example.ui.components.actionColor
-import com.example.ui.components.hebrewLabel
+import com.example.settings.model.AppRuleAction
+import com.example.settings.model.AppRuleEntity
+import com.example.settings.model.ConditionScope
+import com.example.settings.model.DomainFilterMode
+import com.example.settings.model.DomainListType
+import com.example.settings.model.DomainRuleEntity
+import com.example.settings.ui.AppWithRule
+import com.example.settings.ui.FirewallUiState
+import com.example.settings.ui.components.AppIconImage
+import com.example.settings.ui.components.CompactActionSelector
+import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.actionColor
+import com.example.settings.ui.components.hebrewLabel
 
 private enum class AppFilterTab(val label: String) {
     ALL("הכל"),

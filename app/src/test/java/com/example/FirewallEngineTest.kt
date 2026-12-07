@@ -6,6 +6,7 @@ import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
 import com.example.data.model.NetworkContext
 import com.example.data.model.NetworkTransport
@@ -226,5 +227,60 @@ class FirewallEngineTest {
         // App S blocks H, allows Y
         assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.apps", "h.example.com", 443, false, wifi).verdict)
         assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.apps", "y.example.com", 443, false, wifi).verdict)
+    }
+
+    @Test
+    fun `default firewall settings block regular apps, system apps, and unlisted domains`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        evaluator.updateSnapshot(
+            settings = FirewallSettings(),
+            appRules = emptyList(),
+            domainRules = emptyList(),
+            systemPackages = setOf("com.android.vending", "uid:1000")
+        )
+
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("org.telegram.messenger", "t.me", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.android.vending", "play.googleapis.com", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("uid:1000", "connectivitycheck.gstatic.com", 443, false, wifi).verdict)
+    }
+
+    @Test
+    fun `domain match mode flexible includes subdomains while exact matches only exact host`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        val appRules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.browser",
+                defaultAction = AppRuleAction.DOMAIN_FILTER,
+                domainFilterMode = DomainFilterMode.BLACKLIST_ONLY
+            )
+        )
+        val domainRules = listOf(
+            DomainRuleEntity(
+                id = 50,
+                pattern = "h.s",
+                listType = DomainListType.BLACKLIST,
+                scope = ConditionScope.ALWAYS
+            )
+        )
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+
+        // Flexible mode: blocking h.s also blocks a.h.s
+        evaluator.updateSnapshot(
+            settings = FirewallSettings(domainMatchMode = DomainMatchMode.FLEXIBLE),
+            appRules = appRules,
+            domainRules = domainRules
+        )
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "h.s", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "a.h.s", 443, false, wifi).verdict)
+
+        // Exact mode: blocking h.s blocks h.s ONLY, allowing a.h.s
+        evaluator.updateSnapshot(
+            settings = FirewallSettings(domainMatchMode = DomainMatchMode.EXACT),
+            appRules = appRules,
+            domainRules = domainRules
+        )
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "h.s", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "a.h.s", 443, false, wifi).verdict)
     }
 }

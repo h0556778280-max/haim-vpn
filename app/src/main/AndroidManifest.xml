@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <permission
+        android:name="com.aistudio.netwall.jstarx.permission.MANAGE_FIREWALL"
+        android:protectionLevel="signature" />
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -72,6 +76,12 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local VPN packet firewall filtering per-app and per-domain network access" />
         </service>
+
+        <provider
+            android:name=".ipc.FirewallControlProvider"
+            android:authorities="com.aistudio.netwall.jstarx.firewall.provider"
+            android:exported="true"
+            android:permission="com.aistudio.netwall.jstarx.permission.MANAGE_FIREWALL" />
 
         <receiver
             android:name=".vpn.BootReceiver"

@@ -9,7 +9,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppRuleAction
 import com.example.data.model.DomainFilterMode
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
+import com.example.data.model.LogGroupingMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -17,9 +19,11 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class FirewallSettings(
     val vpnDesiredEnabled: Boolean = false,
-    val defaultNewAppAction: AppRuleAction = AppRuleAction.ALLOW,
-    val defaultSystemAppAction: AppRuleAction = AppRuleAction.ALLOW,
-    val globalDomainMode: DomainFilterMode = DomainFilterMode.BLACKLIST_ONLY,
+    val defaultNewAppAction: AppRuleAction = AppRuleAction.BLOCK,
+    val defaultSystemAppAction: AppRuleAction = AppRuleAction.BLOCK,
+    val globalDomainMode: DomainFilterMode = DomainFilterMode.WHITELIST_ONLY,
+    val domainMatchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
+    val logGroupingMode: LogGroupingMode = LogGroupingMode.EXACT,
     val loggingEnabled: Boolean = true,
     val showSystemApps: Boolean = false,
     val autoProbeOnNetworkChange: Boolean = true,
@@ -36,6 +40,8 @@ class SettingsRepository(private val context: Context) {
         val DEFAULT_NEW_APP_ACTION = stringPreferencesKey("default_new_app_action")
         val DEFAULT_SYSTEM_APP_ACTION = stringPreferencesKey("default_system_app_action")
         val GLOBAL_DOMAIN_MODE = stringPreferencesKey("global_domain_mode")
+        val DOMAIN_MATCH_MODE = stringPreferencesKey("domain_match_mode")
+        val LOG_GROUPING_MODE = stringPreferencesKey("log_grouping_mode")
         val LOGGING_ENABLED = booleanPreferencesKey("logging_enabled")
         val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         val AUTO_PROBE = booleanPreferencesKey("auto_probe")
@@ -50,14 +56,20 @@ class SettingsRepository(private val context: Context) {
             vpnDesiredEnabled = prefs[Keys.VPN_DESIRED_ENABLED] ?: false,
             defaultNewAppAction = prefs[Keys.DEFAULT_NEW_APP_ACTION]
                 ?.let { runCatching { AppRuleAction.valueOf(it) }.getOrNull() }
-                ?: AppRuleAction.ALLOW,
+                ?: AppRuleAction.BLOCK,
             defaultSystemAppAction = prefs[Keys.DEFAULT_SYSTEM_APP_ACTION]
                 ?.let { runCatching { AppRuleAction.valueOf(it) }.getOrNull() }
-                ?: AppRuleAction.ALLOW,
+                ?: AppRuleAction.BLOCK,
             globalDomainMode = prefs[Keys.GLOBAL_DOMAIN_MODE]
                 ?.let { runCatching { DomainFilterMode.valueOf(it) }.getOrNull() }
                 ?.takeIf { it != DomainFilterMode.USE_GLOBAL }
-                ?: DomainFilterMode.BLACKLIST_ONLY,
+                ?: DomainFilterMode.WHITELIST_ONLY,
+            domainMatchMode = prefs[Keys.DOMAIN_MATCH_MODE]
+                ?.let { runCatching { DomainMatchMode.valueOf(it) }.getOrNull() }
+                ?: DomainMatchMode.FLEXIBLE,
+            logGroupingMode = prefs[Keys.LOG_GROUPING_MODE]
+                ?.let { runCatching { LogGroupingMode.valueOf(it) }.getOrNull() }
+                ?: LogGroupingMode.EXACT,
             loggingEnabled = prefs[Keys.LOGGING_ENABLED] ?: true,
             showSystemApps = prefs[Keys.SHOW_SYSTEM_APPS] ?: false,
             autoProbeOnNetworkChange = prefs[Keys.AUTO_PROBE] ?: true,
@@ -76,18 +88,26 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setDefaultNewAppAction(action: AppRuleAction) {
-        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
+        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
         context.dataStore.edit { it[Keys.DEFAULT_NEW_APP_ACTION] = safe.name }
     }
 
     suspend fun setDefaultSystemAppAction(action: AppRuleAction) {
-        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.ALLOW else action
+        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
         context.dataStore.edit { it[Keys.DEFAULT_SYSTEM_APP_ACTION] = safe.name }
     }
 
     suspend fun setGlobalDomainMode(mode: DomainFilterMode) {
-        val safe = if (mode == DomainFilterMode.USE_GLOBAL) DomainFilterMode.BLACKLIST_ONLY else mode
+        val safe = if (mode == DomainFilterMode.USE_GLOBAL) DomainFilterMode.WHITELIST_ONLY else mode
         context.dataStore.edit { it[Keys.GLOBAL_DOMAIN_MODE] = safe.name }
+    }
+
+    suspend fun setDomainMatchMode(mode: DomainMatchMode) {
+        context.dataStore.edit { it[Keys.DOMAIN_MATCH_MODE] = mode.name }
+    }
+
+    suspend fun setLogGroupingMode(mode: LogGroupingMode) {
+        context.dataStore.edit { it[Keys.LOG_GROUPING_MODE] = mode.name }
     }
 
     suspend fun setLoggingEnabled(enabled: Boolean) {

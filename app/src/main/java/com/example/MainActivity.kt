@@ -2,85 +2,66 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.ReceiptLong
-import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
-import com.example.ui.FirewallViewModel
-import com.example.ui.screens.AppsScreen
-import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.DomainsScreen
-import com.example.ui.screens.LogsAndSettingsScreen
 import com.example.ui.theme.NetWallTheme
 import com.example.vpn.FirewallVpnService
-
-const val ROUTE_DASHBOARD = "dashboard"
-const val ROUTE_APPS = "apps"
-const val ROUTE_DOMAINS = "domains"
-const val ROUTE_LOGS = "logs"
-
-private data class NavDestination(
-    val route: String,
-    val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector
-)
-
-private val NAV_DESTINATIONS = listOf(
-    NavDestination(ROUTE_DASHBOARD, R.string.nav_dashboard, Icons.Filled.Shield, Icons.Outlined.Shield),
-    NavDestination(ROUTE_APPS, R.string.nav_apps, Icons.Filled.Apps, Icons.Outlined.Apps),
-    NavDestination(ROUTE_DOMAINS, R.string.nav_domains, Icons.Filled.Language, Icons.Outlined.Language),
-    NavDestination(ROUTE_LOGS, R.string.nav_logs, Icons.Filled.ReceiptLong, Icons.Outlined.ReceiptLong)
-)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,7 +70,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                 NetWallTheme {
-                    NetWallRoot()
+                    VpnActivatorScreen()
                 }
             }
         }
@@ -97,16 +78,19 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun NetWallRoot(viewModel: FirewallViewModel = viewModel()) {
+private fun VpnActivatorScreen() {
     val context = LocalContext.current
-    val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val navController = rememberNavController()
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: ROUTE_DASHBOARD
+    val vpnStats by FirewallVpnService.vpnStats.collectAsStateWithLifecycle()
+    val vpnActive = vpnStats.isRunning
+
+    val accentColor by animateColorAsState(
+        targetValue = if (vpnActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+        label = "vpnAccent"
+    )
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-        onResult = { /* Service still starts cleanly; notification shows if granted */ }
+        onResult = { }
     )
 
     val vpnPrepareLauncher = rememberLauncherForActivityResult(
@@ -130,145 +114,129 @@ fun NetWallRoot(viewModel: FirewallViewModel = viewModel()) {
         }
     }
 
-    val toggleVpn: (Boolean) -> Unit = { enable ->
-        if (enable) {
+    val toggleVpn: () -> Unit = {
+        if (vpnActive) {
+            FirewallVpnService.stopService(context)
+        } else {
             val prepareIntent = VpnService.prepare(context)
             if (prepareIntent != null) {
                 vpnPrepareLauncher.launch(prepareIntent)
             } else {
                 FirewallVpnService.startService(context)
             }
-        } else {
-            FirewallVpnService.stopService(context)
         }
     }
 
-    val openVpnSettings: () -> Unit = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-    }
-
-    val openBatterySettings: () -> Unit = {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-
-    val navigateTo: (String) -> Unit = { route ->
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
-            }
-            launchSingleTop = true
-            restoreState = true
-        }
-    }
-
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
-
-        Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
-            bottomBar = {
-                if (!useRail) {
-                    NavigationBar {
-                        NAV_DESTINATIONS.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { navigateTo(dest.route) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = stringResource(dest.labelRes)
-                                    )
-                                },
-                                label = { Text(stringResource(dest.labelRes), maxLines = 1) },
-                                modifier = Modifier.testTag("nav_${dest.route}")
-                            )
-                        }
-                    }
-                }
-            }
-        ) { innerPadding ->
-            Row(
+    Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .border(
+                        width = 1.dp,
+                        color = accentColor.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(24.dp)
+                    )
             ) {
-                if (useRail) {
-                    NavigationRail {
-                        NAV_DESTINATIONS.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { navigateTo(dest.route) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = stringResource(dest.labelRes)
-                                    )
-                                },
-                                label = { Text(stringResource(dest.labelRes), maxLines = 1) },
-                                modifier = Modifier.testTag("nav_rail_${dest.route}")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    accentColor.copy(alpha = 0.16f),
+                                    Color.Transparent
+                                )
                             )
-                        }
-                    }
-                }
-
-                NavHost(
-                    navController = navController,
-                    startDestination = ROUTE_DASHBOARD,
-                    modifier = Modifier.weight(1f)
+                        )
+                        .padding(horizontal = 20.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    composable(ROUTE_DASHBOARD) {
-                        DashboardScreen(
-                            state = state,
-                            onToggleVpn = toggleVpn,
-                            onProbeNetwork = viewModel::triggerNetworkProbe,
-                            onOpenVpnSystemSettings = openVpnSettings,
-                            onSetDefaultNewAppAction = viewModel::setDefaultNewAppAction,
-                            onSetDefaultSystemAppAction = viewModel::setDefaultSystemAppAction,
-                            onSetGlobalDomainMode = viewModel::setGlobalDomainMode,
-                            onSetManualProvider = viewModel::setManualProviderOverride
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = 0.18f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (vpnActive) Icons.Default.VerifiedUser else Icons.Default.Shield,
+                            contentDescription = if (vpnActive) "VPN פעיל" else "VPN כבוי",
+                            tint = accentColor,
+                            modifier = Modifier.size(38.dp)
                         )
                     }
-                    composable(ROUTE_APPS) {
-                        AppsScreen(
-                            state = state,
-                            getAppIcon = viewModel::getAppIcon,
-                            onSetAppDefaultAction = viewModel::setAppDefaultAction,
-                            onUpdateAppRuleFields = viewModel::updateAppRuleFields,
-                            onAddAppDomainRule = viewModel::addDomainRule,
-                            onDeleteDomainRule = viewModel::deleteDomainRule,
-                            onToggleShowSystemApps = viewModel::setShowSystemApps,
-                            onApplyActionToAllSystemApps = viewModel::applyActionToAllSystemApps,
-                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault
+
+                    Text(
+                        text = if (vpnActive) "VPN פעיל" else "VPN כבוי",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Text(
+                        text = if (vpnActive) {
+                            "חומת הרשת מסננת כעת את כל התעבורה במכשיר."
+                        } else {
+                            "לחץ להפעלת סינון ה-VPN המקומי."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+
+                    vpnStats.lastError?.let { err ->
+                        Text(
+                            text = "שגיאה: $err",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center
                         )
                     }
-                    composable(ROUTE_DOMAINS) {
-                        DomainsScreen(
-                            state = state,
-                            onAddDomainRule = viewModel::addDomainRule,
-                            onAddDomainsBulk = viewModel::addDomainRulesBulk,
-                            onToggleDomainRule = viewModel::setDomainRuleEnabled,
-                            onDeleteDomainRule = viewModel::deleteDomainRule
+
+                    Spacer(Modifier.height(4.dp))
+
+                    Button(
+                        onClick = toggleVpn,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (vpnActive) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            contentColor = if (vpnActive) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimary
+                            }
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        contentPadding = PaddingValues(vertical = 16.dp, horizontal = 20.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
+                            .testTag("vpn_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp)
                         )
-                    }
-                    composable(ROUTE_LOGS) {
-                        LogsAndSettingsScreen(
-                            state = state,
-                            onAddDomainRule = viewModel::addDomainRule,
-                            onClearLogs = viewModel::clearLogs,
-                            onSetLoggingEnabled = viewModel::setLoggingEnabled,
-                            onSetAutoProbe = viewModel::setAutoProbe,
-                            onUpdateProbeConfig = viewModel::updateProbeConfig,
-                            onOpenVpnSettings = openVpnSettings,
-                            onOpenBatterySettings = openBatterySettings
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            text = if (vpnActive) "כבה VPN" else "הפעל VPN",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }

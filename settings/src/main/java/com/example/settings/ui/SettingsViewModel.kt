@@ -1,23 +1,26 @@
-package com.example.ui
+package com.example.settings.ui
 
 import android.app.Application
 import android.graphics.drawable.Drawable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.NetWallApp
-import com.example.data.db.AppRuleEntity
-import com.example.data.db.ConnectionLogEntity
-import com.example.data.db.DomainRuleEntity
-import com.example.data.model.AppRuleAction
-import com.example.data.model.ConditionScope
-import com.example.data.model.DomainFilterMode
-import com.example.data.model.DomainListType
-import com.example.data.model.FilterProvider
-import com.example.data.model.InstalledAppInfo
-import com.example.data.model.NetworkContext
-import com.example.data.model.VpnStats
-import com.example.data.preferences.FirewallSettings
-import com.example.vpn.FirewallVpnService
+import com.example.settings.ipc.RemoteFirewallClient
+import com.example.settings.model.AppRuleAction
+import com.example.settings.model.AppRuleEntity
+import com.example.settings.model.ConditionScope
+import com.example.settings.model.ConnectionLogEntity
+import com.example.settings.model.ConnectionState
+import com.example.settings.model.DomainFilterMode
+import com.example.settings.model.DomainListType
+import com.example.settings.model.DomainMatchMode
+import com.example.settings.model.DomainRuleEntity
+import com.example.settings.model.FilterProvider
+import com.example.settings.model.FirewallSettings
+import com.example.settings.model.InstalledAppInfo
+import com.example.settings.model.LogGroupingMode
+import com.example.settings.model.NetworkContext
+import com.example.settings.model.VpnStats
+import com.example.settings.model.resolveEffectiveAppAction
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +36,8 @@ data class AppWithRule(
 )
 
 data class FirewallUiState(
+    val connectionState: ConnectionState = ConnectionState.CONNECTING,
+    val connectionError: String? = null,
     val vpnStats: VpnStats = VpnStats(),
     val networkContext: NetworkContext = NetworkContext(),
     val settings: FirewallSettings = FirewallSettings(),
@@ -42,45 +47,45 @@ data class FirewallUiState(
     val isRefreshingApps: Boolean = false
 )
 
-class FirewallViewModel(application: Application) : AndroidViewModel(application) {
-    private val container = (application as NetWallApp).container
-    private val repository = container.repository
-    private val settingsRepo = container.settingsRepository
-    private val networkDetector = container.networkDetector
-    private val evaluator = container.ruleEvaluator
-
+class SettingsViewModel(application: Application) : AndroidViewModel(application) {
+    private val client = RemoteFirewallClient(application)
     private val _isRefreshingApps = MutableStateFlow(false)
 
     val uiState: StateFlow<FirewallUiState> = combine(
-        FirewallVpnService.vpnStats,
-        networkDetector.networkContext,
-        repository.settingsFlow,
-        repository.installedApps,
-        repository.appRulesFlow,
-        repository.domainRulesFlow,
-        repository.recentLogsFlow,
+        client.connectionState,
+        client.connectionError,
+        client.vpnStats,
+        client.networkContext,
+        client.settings,
+        client.installedApps,
+        client.appRules,
+        client.domainRules,
+        client.logs,
         _isRefreshingApps
     ) { values ->
+        val connState = values[0] as ConnectionState
+        val connErr = values[1] as String?
+        val vpnStats = values[2] as VpnStats
+        val netCtx = values[3] as NetworkContext
+        val settings = values[4] as FirewallSettings
         @Suppress("UNCHECKED_CAST")
-        val vpnStats = values[0] as VpnStats
-        val netCtx = values[1] as NetworkContext
-        val settings = values[2] as FirewallSettings
+        val installed = values[5] as List<InstalledAppInfo>
         @Suppress("UNCHECKED_CAST")
-        val installed = values[3] as List<InstalledAppInfo>
+        val appRules = values[6] as List<AppRuleEntity>
         @Suppress("UNCHECKED_CAST")
-        val appRules = values[4] as List<AppRuleEntity>
+        val domainRules = values[7] as List<DomainRuleEntity>
         @Suppress("UNCHECKED_CAST")
-        val domainRules = values[5] as List<DomainRuleEntity>
-        @Suppress("UNCHECKED_CAST")
-        val logs = values[6] as List<ConnectionLogEntity>
-        val refreshing = values[7] as Boolean
+        val logs = values[8] as List<ConnectionLogEntity>
+        val refreshing = values[9] as Boolean
 
         val rulesMap = appRules.associateBy { it.packageName }
         val combinedApps = installed.map { info ->
             val rule = rulesMap[info.packageName]
-            val (effectiveAction, effectiveMode) = evaluator.resolveEffectiveAppAction(
-                info.packageName,
-                netCtx
+            val (effectiveAction, effectiveMode) = resolveEffectiveAppAction(
+                app = info,
+                rule = rule,
+                settings = settings,
+                networkContext = netCtx
             )
             AppWithRule(
                 app = info,
@@ -91,6 +96,8 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         }
 
         FirewallUiState(
+            connectionState = connState,
+            connectionError = connErr,
             vpnStats = vpnStats,
             networkContext = netCtx,
             settings = settings,
@@ -105,23 +112,31 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         initialValue = FirewallUiState()
     )
 
-    fun getAppIcon(packageName: String): Drawable? = repository.getAppIcon(packageName)
+    fun getAppIcon(packageName: String): Drawable? = client.getAppIcon(packageName)
+
+    fun retryConnection() {
+        viewModelScope.launch {
+            client.refreshAll()
+        }
+    }
 
     fun refreshApps() {
         viewModelScope.launch {
             _isRefreshingApps.value = true
-            repository.refreshInstalledApps()
+            client.refreshApps()
             _isRefreshingApps.value = false
         }
     }
 
     fun triggerNetworkProbe() {
-        networkDetector.triggerManualProbe()
+        viewModelScope.launch {
+            client.triggerProbe()
+        }
     }
 
     fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
         viewModelScope.launch {
-            repository.setAppDefaultAction(packageName, action)
+            client.setAppDefaultAction(packageName, action)
         }
     }
 
@@ -135,7 +150,7 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         domainFilterMode: DomainFilterMode? = null
     ) {
         viewModelScope.launch {
-            repository.updateAppRuleFields(
+            client.updateAppRuleFields(
                 packageName = packageName,
                 defaultAction = defaultAction,
                 wifiAction = wifiAction,
@@ -154,7 +169,7 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         packageName: String? = null
     ) {
         viewModelScope.launch {
-            repository.addDomainRule(pattern, listType, scope, packageName)
+            client.addDomainRule(pattern, listType, scope, packageName)
         }
     }
 
@@ -165,85 +180,97 @@ class FirewallViewModel(application: Application) : AndroidViewModel(application
         packageName: String? = null
     ) {
         viewModelScope.launch {
-            repository.addDomainRulesBulk(rawLines, listType, scope, packageName)
+            client.addDomainRulesBulk(rawLines, listType, scope, packageName)
         }
     }
 
     fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
         viewModelScope.launch {
-            repository.setDomainRuleEnabled(id, enabled)
+            client.setDomainRuleEnabled(id, enabled)
         }
     }
 
     fun deleteDomainRule(id: Long) {
         viewModelScope.launch {
-            repository.deleteDomainRule(id)
+            client.deleteDomainRule(id)
         }
     }
 
     fun clearLogs() {
         viewModelScope.launch {
-            repository.clearLogs()
+            client.clearLogs()
         }
     }
 
     fun setDefaultNewAppAction(action: AppRuleAction) {
         viewModelScope.launch {
-            settingsRepo.setDefaultNewAppAction(action)
+            client.setDefaultNewAppAction(action)
         }
     }
 
     fun setDefaultSystemAppAction(action: AppRuleAction) {
         viewModelScope.launch {
-            settingsRepo.setDefaultSystemAppAction(action)
+            client.setDefaultSystemAppAction(action)
         }
     }
 
     fun applyActionToAllSystemApps(action: AppRuleAction) {
         viewModelScope.launch {
-            repository.applyActionToAllSystemApps(action)
+            client.applyActionToAllSystemApps(action)
         }
     }
 
     fun resetSystemAppsToDefault(defaultAction: AppRuleAction) {
         viewModelScope.launch {
-            repository.resetSystemAppsToDefault(defaultAction)
+            client.resetSystemAppsToDefault(defaultAction)
         }
     }
 
     fun setGlobalDomainMode(mode: DomainFilterMode) {
         viewModelScope.launch {
-            settingsRepo.setGlobalDomainMode(mode)
+            client.setGlobalDomainMode(mode)
+        }
+    }
+
+    fun setDomainMatchMode(mode: DomainMatchMode) {
+        viewModelScope.launch {
+            client.setDomainMatchMode(mode)
+        }
+    }
+
+    fun setLogGroupingMode(mode: LogGroupingMode) {
+        viewModelScope.launch {
+            client.setLogGroupingMode(mode)
         }
     }
 
     fun setLoggingEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            settingsRepo.setLoggingEnabled(enabled)
+            client.setLoggingEnabled(enabled)
         }
     }
 
     fun setShowSystemApps(show: Boolean) {
         viewModelScope.launch {
-            settingsRepo.setShowSystemApps(show)
+            client.setShowSystemApps(show)
         }
     }
 
     fun setAutoProbe(enabled: Boolean) {
         viewModelScope.launch {
-            settingsRepo.setAutoProbeOnNetworkChange(enabled)
+            client.setAutoProbe(enabled)
         }
     }
 
     fun setManualProviderOverride(provider: FilterProvider?) {
         viewModelScope.launch {
-            settingsRepo.setManualProviderOverride(provider)
+            client.setManualProviderOverride(provider)
         }
     }
 
     fun updateProbeConfig(netfreeUrl: String, etrogHost: String, etrogKeywords: String) {
         viewModelScope.launch {
-            settingsRepo.updateProbeConfig(netfreeUrl, etrogHost, etrogKeywords)
+            client.updateProbeConfig(netfreeUrl, etrogHost, etrogKeywords)
         }
     }
 }
