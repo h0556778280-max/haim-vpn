@@ -257,9 +257,11 @@ class BootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val desired = app.container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
-                if (desired && VpnService.prepare(context) == null) {
-                    FirewallVpnService.startService(context)
+                runCatching {
+                    val desired = app.container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
+                    if (desired && VpnService.prepare(context) == null) {
+                        FirewallVpnService.startService(context)
+                    }
                 }
             } finally {
                 pending.finish()

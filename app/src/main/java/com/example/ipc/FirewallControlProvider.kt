@@ -38,45 +38,49 @@ class FirewallControlProvider : ContentProvider() {
     }
 
     override fun onCreate(): Boolean {
-        val app = context?.applicationContext as? NetWallApp ?: return false
-        val resolver = context?.contentResolver ?: return false
-        val c = app.container
+        val app = context?.applicationContext as? NetWallApp ?: return true
+        val resolver = context?.contentResolver ?: return true
 
         scope.launch {
-            FirewallVpnService.vpnStats.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
-                delay(250L)
-            }
-        }
-        scope.launch {
-            c.networkDetector.networkContext.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
-            }
-        }
-        scope.launch {
-            c.repository.settingsFlow.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
-            }
-        }
-        scope.launch {
-            c.repository.installedApps.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_APPS, null)
-            }
-        }
-        scope.launch {
-            c.repository.appRulesFlow.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
-            }
-        }
-        scope.launch {
-            c.repository.domainRulesFlow.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
-            }
-        }
-        scope.launch {
-            c.repository.recentLogsFlow.drop(1).conflate().collect {
-                resolver.notifyChange(FirewallIpcContract.URI_LOGS, null)
-                delay(400L)
+            runCatching {
+                val c = app.container
+                launch {
+                    FirewallVpnService.vpnStats.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
+                        delay(250L)
+                    }
+                }
+                launch {
+                    c.networkDetector.networkContext.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
+                    }
+                }
+                launch {
+                    c.repository.settingsFlow.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
+                    }
+                }
+                launch {
+                    c.repository.installedApps.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_APPS, null)
+                    }
+                }
+                launch {
+                    c.repository.appRulesFlow.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
+                    }
+                }
+                launch {
+                    c.repository.domainRulesFlow.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                    }
+                }
+                launch {
+                    c.repository.recentLogsFlow.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_LOGS, null)
+                        delay(400L)
+                    }
+                }
             }
         }
         return true

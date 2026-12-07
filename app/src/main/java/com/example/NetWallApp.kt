@@ -26,8 +26,8 @@ class AppContainer(application: Application) {
     )
 
     init {
-        networkDetector.start()
         appScope.launch {
+            runCatching { networkDetector.start() }
             settingsRepository.settingsFlow.collect { settings ->
                 networkDetector.updateSettings(settings)
             }
@@ -36,11 +36,12 @@ class AppContainer(application: Application) {
 }
 
 class NetWallApp : Application() {
-    lateinit var container: AppContainer
-        private set
+    val container: AppContainer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AppContainer(this)
+    }
 
     override fun onCreate() {
         super.onCreate()
-        container = AppContainer(this)
+        container
     }
 }

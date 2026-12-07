@@ -24,6 +24,7 @@ import com.example.settings.model.VpnStats
 import com.example.settings.model.resolveEffectiveAppAction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,6 +73,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val _pendingImport = MutableStateFlow<PendingBackupImport?>(null)
     val pendingImport: StateFlow<PendingBackupImport?> = _pendingImport.asStateFlow()
+
+    val saveErrorEvents: SharedFlow<String> = client.saveErrorEvents
 
     val uiState: StateFlow<FirewallUiState> = combine(
         client.connectionState,

@@ -1,5 +1,6 @@
 package com.example.settings.ipc
 
+import android.content.ContentProviderClient
 import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
@@ -30,8 +31,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,6 +74,9 @@ class RemoteFirewallClient(private val context: Context) {
 
     private val _logs = MutableStateFlow<List<ConnectionLogEntity>>(emptyList())
     val logs: StateFlow<List<ConnectionLogEntity>> = _logs.asStateFlow()
+
+    private val _saveErrorEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val saveErrorEvents: SharedFlow<String> = _saveErrorEvents.asSharedFlow()
 
     private val refreshRequests = Channel<Uri?>(Channel.CONFLATED)
 
@@ -130,76 +137,108 @@ class RemoteFirewallClient(private val context: Context) {
         fetchLogs()
     }
 
-    private fun handleIpcException(t: Throwable) {
-        when (t) {
+    private fun handleIpcException(t: Throwable): String {
+        return when (t) {
             is SecurityException -> {
                 _connectionState.value = ConnectionState.SIGNATURE_MISMATCH
+                val msg = "אי התאמת חתימה מול אפליקציית ה-VPN — ההגדרה לא נשמרה."
                 _connectionError.value = "חוסר תאימות בחתימה בין אפליקציית ה-VPN להגדרות. התקן את שתי האפליקציות מאותה חתימה."
+                msg
             }
             else -> {
                 if (!isVpnAppInstalled()) {
                     _connectionState.value = ConnectionState.VPN_APP_MISSING
                     _connectionError.value = "אפליקציית ה-VPN אינה מותקנת במכשיר."
+                    "אפליקציית חומת הרשת אינה מותקנת — ההגדרה לא נשמרה."
                 } else {
                     _connectionState.value = ConnectionState.ERROR
-                    _connectionError.value = t.message ?: "שגיאה בחיבור לאפליקציית ה-VPN"
+                    _connectionError.value = "חלה שגיאת תקשורת מול אפליקציית ה-VPN (${t.javaClass.simpleName})"
+                    "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
                 }
             }
         }
     }
 
-    private fun fetchStatus(): Boolean {
+    private fun handleProviderUnavailable(): String {
+        return if (!isVpnAppInstalled()) {
+            _connectionState.value = ConnectionState.VPN_APP_MISSING
+            _connectionError.value = "אפליקציית ה-VPN אינה מותקנת במכשיר."
+            "אפליקציית חומת הרשת אינה מותקנת — ההגדרה לא נשמרה."
+        } else {
+            _connectionState.value = ConnectionState.ERROR
+            _connectionError.value = "מנוע ה-VPN אינו זמין כרגע או לא החזיר תשובה."
+            "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
+        }
+    }
+
+    private inline fun <T> withUnstableClient(
+        onFailureMessage: (String) -> Unit = {},
+        block: (ContentProviderClient) -> T
+    ): T? {
+        var client: ContentProviderClient? = null
         return try {
-            val cursor = resolver.query(FirewallIpcContract.URI_STATUS, null, null, null, null)
+            client = resolver.acquireUnstableContentProviderClient(FirewallIpcContract.AUTHORITY)
+            if (client == null) {
+                onFailureMessage(handleProviderUnavailable())
+                null
+            } else {
+                block(client)
+            }
+        } catch (t: Throwable) {
+            onFailureMessage(handleIpcException(t))
+            null
+        } finally {
+            runCatching { client?.close() }
+        }
+    }
+
+    private fun fetchStatus(): Boolean {
+        return withUnstableClient { client ->
+            val cursor = client.query(FirewallIpcContract.URI_STATUS, null, null, null, null)
             if (cursor == null) {
-                if (!isVpnAppInstalled()) {
-                    _connectionState.value = ConnectionState.VPN_APP_MISSING
-                } else {
-                    _connectionState.value = ConnectionState.ERROR
-                    _connectionError.value = "מנוע ה-VPN לא החזיר תשובה"
-                }
-                return false
+                handleProviderUnavailable()
+                return@withUnstableClient false
             }
             cursor.use { c ->
                 if (c.moveToFirst()) {
                     _vpnStats.value = VpnStats(
-                        isRunning = c.getInt(c.getColumnIndexOrThrow("vpn_running")) == 1,
-                        isAlwaysOnDetected = c.getInt(c.getColumnIndexOrThrow("vpn_always_on")) == 1,
-                        activeTcpSessions = c.getInt(c.getColumnIndexOrThrow("active_tcp")),
-                        activeUdpSessions = c.getInt(c.getColumnIndexOrThrow("active_udp")),
-                        allowedPackets = c.getLong(c.getColumnIndexOrThrow("allowed_packets")),
-                        blockedPackets = c.getLong(c.getColumnIndexOrThrow("blocked_packets")),
-                        bytesForwarded = c.getLong(c.getColumnIndexOrThrow("bytes_forwarded")),
-                        lastError = c.getString(c.getColumnIndexOrThrow("last_error"))
+                        isRunning = c.getIntSafe("vpn_running") == 1,
+                        isAlwaysOnDetected = c.getIntSafe("vpn_always_on") == 1,
+                        activeTcpSessions = c.getIntSafe("active_tcp"),
+                        activeUdpSessions = c.getIntSafe("active_udp"),
+                        allowedPackets = c.getLongSafe("allowed_packets"),
+                        blockedPackets = c.getLongSafe("blocked_packets"),
+                        bytesForwarded = c.getLongSafe("bytes_forwarded"),
+                        lastError = c.getStringSafe("last_error")
                     )
-                    val dnsRaw = c.getString(c.getColumnIndexOrThrow("net_dns")).orEmpty()
+                    val dnsRaw = c.getStringSafe("net_dns").orEmpty()
                     _networkContext.value = NetworkContext(
-                        transport = parseEnum(c.getString(c.getColumnIndexOrThrow("net_transport")), NetworkTransport.UNKNOWN),
-                        provider = parseEnum(c.getString(c.getColumnIndexOrThrow("net_provider")), FilterProvider.UNKNOWN),
-                        isConnected = c.getInt(c.getColumnIndexOrThrow("net_connected")) == 1,
-                        carrierOrNetworkName = c.getString(c.getColumnIndexOrThrow("net_carrier")).orEmpty(),
-                        interfaceName = c.getString(c.getColumnIndexOrThrow("net_iface")).orEmpty(),
+                        transport = parseEnum(c.getStringSafe("net_transport"), NetworkTransport.UNKNOWN),
+                        provider = parseEnum(c.getStringSafe("net_provider"), FilterProvider.UNKNOWN),
+                        isConnected = c.getIntSafe("net_connected") == 1,
+                        carrierOrNetworkName = c.getStringSafe("net_carrier").orEmpty(),
+                        interfaceName = c.getStringSafe("net_iface").orEmpty(),
                         dnsServers = dnsRaw.split(',').filter { it.isNotBlank() },
-                        probeSummary = c.getString(c.getColumnIndexOrThrow("net_probe_summary")).orEmpty(),
-                        lastProbeTimestampMs = c.getLong(c.getColumnIndexOrThrow("net_probe_ts")),
-                        isManualProviderOverride = c.getInt(c.getColumnIndexOrThrow("net_manual_override")) == 1,
-                        netfreeCertInstalled = c.getInt(c.getColumnIndexOrThrow("net_nf_cert")) == 1,
-                        etrogCertInstalled = c.getInt(c.getColumnIndexOrThrow("net_etrog_cert")) == 1
+                        probeSummary = c.getStringSafe("net_probe_summary").orEmpty(),
+                        lastProbeTimestampMs = c.getLongSafe("net_probe_ts"),
+                        isManualProviderOverride = c.getIntSafe("net_manual_override") == 1,
+                        netfreeCertInstalled = c.getIntSafe("net_nf_cert") == 1,
+                        etrogCertInstalled = c.getIntSafe("net_etrog_cert") == 1
                     )
-                    val manualRaw = c.getString(c.getColumnIndexOrThrow("set_manual_provider"))
+                    val manualRaw = c.getStringSafe("set_manual_provider")
                     _settings.value = FirewallSettings(
-                        vpnDesiredEnabled = c.getInt(c.getColumnIndexOrThrow("set_vpn_desired")) == 1,
-                        defaultNewAppAction = parseEnum(c.getString(c.getColumnIndexOrThrow("set_default_new_app")), AppRuleAction.BLOCK),
-                        defaultSystemAppAction = parseEnum(c.getString(c.getColumnIndexOrThrow("set_default_system_app")), AppRuleAction.BLOCK),
-                        globalDomainMode = parseEnum(c.getString(c.getColumnIndexOrThrow("set_global_domain_mode")), DomainFilterMode.WHITELIST_ONLY),
-                        domainMatchMode = parseEnum(c.getString(c.getColumnIndexOrThrow("set_domain_match_mode")), DomainMatchMode.FLEXIBLE),
-                        logGroupingMode = parseEnum(c.getString(c.getColumnIndexOrThrow("set_log_grouping_mode")), LogGroupingMode.EXACT),
-                        loggingEnabled = c.getInt(c.getColumnIndexOrThrow("set_logging_enabled")) == 1,
-                        showSystemApps = c.getInt(c.getColumnIndexOrThrow("set_show_system_apps")) == 1,
-                        autoProbeOnNetworkChange = c.getInt(c.getColumnIndexOrThrow("set_auto_probe")) == 1,
-                        netfreeProbeUrl = c.getString(c.getColumnIndexOrThrow("set_nf_url")).orEmpty(),
-                        etrogProbeHost = c.getString(c.getColumnIndexOrThrow("set_etrog_host")).orEmpty(),
-                        etrogKeywords = c.getString(c.getColumnIndexOrThrow("set_etrog_keywords")).orEmpty(),
+                        vpnDesiredEnabled = c.getIntSafe("set_vpn_desired") == 1,
+                        defaultNewAppAction = parseEnum(c.getStringSafe("set_default_new_app"), AppRuleAction.BLOCK),
+                        defaultSystemAppAction = parseEnum(c.getStringSafe("set_default_system_app"), AppRuleAction.BLOCK),
+                        globalDomainMode = parseEnum(c.getStringSafe("set_global_domain_mode"), DomainFilterMode.WHITELIST_ONLY),
+                        domainMatchMode = parseEnum(c.getStringSafe("set_domain_match_mode"), DomainMatchMode.FLEXIBLE),
+                        logGroupingMode = parseEnum(c.getStringSafe("set_log_grouping_mode"), LogGroupingMode.EXACT),
+                        loggingEnabled = c.getIntSafe("set_logging_enabled", 1) == 1,
+                        showSystemApps = c.getIntSafe("set_show_system_apps") == 1,
+                        autoProbeOnNetworkChange = c.getIntSafe("set_auto_probe", 1) == 1,
+                        netfreeProbeUrl = c.getStringSafe("set_nf_url").orEmpty(),
+                        etrogProbeHost = c.getStringSafe("set_etrog_host").orEmpty(),
+                        etrogKeywords = c.getStringSafe("set_etrog_keywords").orEmpty(),
                         manualProviderOverride = manualRaw?.takeIf { it.isNotBlank() }?.let { parseEnum(it, FilterProvider.UNKNOWN) }
                     )
                 }
@@ -207,10 +246,7 @@ class RemoteFirewallClient(private val context: Context) {
             _connectionState.value = ConnectionState.CONNECTED
             _connectionError.value = null
             true
-        } catch (t: Throwable) {
-            handleIpcException(t)
-            false
-        }
+        } ?: false
     }
 
     private fun fetchApps() {
@@ -329,21 +365,51 @@ class RemoteFirewallClient(private val context: Context) {
         }
     }
 
-    private inline fun runQuery(uri: Uri, block: (Cursor) -> Unit) {
-        try {
-            resolver.query(uri, null, null, null, null)?.use(block)
-        } catch (t: Throwable) {
-            handleIpcException(t)
+    private inline fun runQuery(uri: Uri, crossinline block: (Cursor) -> Unit) {
+        withUnstableClient { client ->
+            client.query(uri, null, null, null, null)?.use(block)
         }
     }
 
-    private suspend fun callMethod(method: String, extras: Bundle = Bundle()): Bundle? = withContext(Dispatchers.IO) {
-        try {
-            resolver.call(FirewallIpcContract.BASE_URI, method, null, extras)
-        } catch (t: Throwable) {
-            handleIpcException(t)
-            null
+    private suspend fun callMethod(
+        method: String,
+        extras: Bundle = Bundle(),
+        emitSaveErrorOnFailure: Boolean = true
+    ): Bundle? = withContext(Dispatchers.IO) {
+        withUnstableClient(
+            onFailureMessage = { msg ->
+                if (emitSaveErrorOnFailure) _saveErrorEvents.tryEmit(msg)
+            }
+        ) { client ->
+            val bundle = client.call(method, null, extras)
+            if (bundle == null) {
+                if (emitSaveErrorOnFailure) {
+                    _saveErrorEvents.tryEmit("חלה שגיאת תקשורת — ההגדרה לא נשמרה.")
+                }
+            } else if (!bundle.getBoolean(FirewallIpcContract.KEY_OK, true) && emitSaveErrorOnFailure) {
+                val err = bundle.getString(FirewallIpcContract.KEY_ERROR)
+                _saveErrorEvents.tryEmit(
+                    if (!err.isNullOrBlank()) "שגיאה בשמירה: $err"
+                    else "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
+                )
+            }
+            bundle
         }
+    }
+
+    private fun Cursor.getIntSafe(column: String, default: Int = 0): Int {
+        val idx = getColumnIndex(column)
+        return if (idx >= 0 && !isNull(idx)) getInt(idx) else default
+    }
+
+    private fun Cursor.getLongSafe(column: String, default: Long = 0L): Long {
+        val idx = getColumnIndex(column)
+        return if (idx >= 0 && !isNull(idx)) getLong(idx) else default
+    }
+
+    private fun Cursor.getStringSafe(column: String): String? {
+        val idx = getColumnIndex(column)
+        return if (idx >= 0 && !isNull(idx)) getString(idx) else null
     }
 
     suspend fun triggerProbe() {
@@ -526,8 +592,8 @@ class RemoteFirewallClient(private val context: Context) {
     }
 
     suspend fun exportBackupJson(): Result<String> {
-        val bundle = callMethod(FirewallIpcContract.METHOD_EXPORT_BACKUP)
-            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "אין חיבור לאפליקציית ה-VPN"))
+        val bundle = callMethod(FirewallIpcContract.METHOD_EXPORT_BACKUP, emitSaveErrorOnFailure = false)
+            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
         val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
         val json = bundle.getString(FirewallIpcContract.KEY_BACKUP_JSON)
         return if (ok && !json.isNullOrBlank()) {
@@ -538,9 +604,11 @@ class RemoteFirewallClient(private val context: Context) {
     }
 
     suspend fun importBackupJson(json: String): Result<Pair<Int, Int>> {
-        val bundle = callMethod(FirewallIpcContract.METHOD_IMPORT_BACKUP, Bundle().apply {
-            putString(FirewallIpcContract.KEY_BACKUP_JSON, json)
-        }) ?: return Result.failure(IllegalStateException(_connectionError.value ?: "אין חיבור לאפליקציית ה-VPN"))
+        val bundle = callMethod(
+            FirewallIpcContract.METHOD_IMPORT_BACKUP,
+            Bundle().apply { putString(FirewallIpcContract.KEY_BACKUP_JSON, json) },
+            emitSaveErrorOnFailure = false
+        ) ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
 
         val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
         return if (ok) {
