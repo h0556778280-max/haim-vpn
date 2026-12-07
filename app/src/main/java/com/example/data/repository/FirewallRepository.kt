@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
+import com.example.data.backup.FirewallBackupCodec
 import com.example.data.db.AppRuleEntity
 import com.example.data.db.ConnectionLogEntity
 import com.example.data.db.DomainRuleEntity
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -376,5 +378,27 @@ class FirewallRepository(
 
     suspend fun clearLogs() {
         dao.clearLogs()
+    }
+
+    data class ImportBackupResult(
+        val appRulesCount: Int,
+        val domainRulesCount: Int
+    )
+
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
+        val currentSettings = settingsRepository.settingsFlow.first()
+        val appRules = dao.getAllAppRulesSync()
+        val domainRules = dao.getAllDomainRulesSync()
+        FirewallBackupCodec.encode(currentSettings, appRules, domainRules)
+    }
+
+    suspend fun importBackupJson(jsonString: String): ImportBackupResult = withContext(Dispatchers.IO) {
+        val payload = FirewallBackupCodec.decode(jsonString)
+        settingsRepository.applyImportedSettings(payload.settings)
+        dao.replaceAllRules(payload.appRules, payload.domainRules)
+        ImportBackupResult(
+            appRulesCount = payload.appRules.size,
+            domainRulesCount = payload.domainRules.size
+        )
     }
 }

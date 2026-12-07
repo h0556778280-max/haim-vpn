@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
 fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val backupFeedback by viewModel.backupFeedback.collectAsStateWithLifecycle()
+    val pendingImport by viewModel.pendingImport.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_DASHBOARD
@@ -226,12 +228,19 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                     composable(ROUTE_LOGS) {
                         LogsAndSettingsScreen(
                             state = state,
+                            backupFeedback = backupFeedback,
+                            pendingImport = pendingImport,
                             onAddDomainRule = viewModel::addDomainRule,
                             onClearLogs = viewModel::clearLogs,
                             onSetLogGroupingMode = viewModel::setLogGroupingMode,
                             onSetLoggingEnabled = viewModel::setLoggingEnabled,
                             onSetAutoProbe = viewModel::setAutoProbe,
                             onUpdateProbeConfig = viewModel::updateProbeConfig,
+                            onExportBackup = viewModel::exportBackupToUri,
+                            onImportBackupUri = viewModel::prepareImportFromUri,
+                            onConfirmImportBackup = viewModel::confirmImportBackup,
+                            onDismissPendingImport = viewModel::dismissPendingImport,
+                            onDismissBackupFeedback = viewModel::dismissBackupFeedback,
                             onOpenVpnSettings = openVpnSettings,
                             onOpenBatterySettings = openBatterySettings
                         )

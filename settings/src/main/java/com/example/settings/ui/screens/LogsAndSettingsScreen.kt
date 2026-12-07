@@ -1,6 +1,11 @@
 package com.example.settings.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,8 +26,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,19 +53,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.horizontalScroll
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.DomainListType
 import com.example.settings.model.LogGroupingMode
+import com.example.settings.ui.BackupFeedback
 import com.example.settings.ui.FirewallUiState
+import com.example.settings.ui.PendingBackupImport
 import com.example.settings.ui.components.StatusPill
 import com.example.settings.ui.components.formatTimeOnly
 import com.example.settings.ui.components.hebrewLabel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private enum class LogFilter { ALL, BLOCKED, ALLOWED }
 
@@ -91,12 +104,19 @@ private fun extractBaseDomainOrIp(domain: String?, ip: String): String {
 @Composable
 fun LogsAndSettingsScreen(
     state: FirewallUiState,
+    backupFeedback: BackupFeedback?,
+    pendingImport: PendingBackupImport?,
     onAddDomainRule: (String, DomainListType, ConditionScope, String?) -> Unit,
     onClearLogs: () -> Unit,
     onSetLogGroupingMode: (LogGroupingMode) -> Unit,
     onSetLoggingEnabled: (Boolean) -> Unit,
     onSetAutoProbe: (Boolean) -> Unit,
     onUpdateProbeConfig: (String, String, String) -> Unit,
+    onExportBackup: (Uri) -> Unit,
+    onImportBackupUri: (Uri) -> Unit,
+    onConfirmImportBackup: () -> Unit,
+    onDismissPendingImport: () -> Unit,
+    onDismissBackupFeedback: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -104,6 +124,18 @@ fun LogsAndSettingsScreen(
     var showSettings by remember { mutableStateOf(false) }
     var logFilter by remember { mutableStateOf(LogFilter.ALL) }
     var selectedEntry by remember { mutableStateOf<GroupedLogEntry?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) onExportBackup(uri)
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportBackupUri(uri)
+    }
 
     Column(
         modifier = modifier
@@ -329,14 +361,54 @@ fun LogsAndSettingsScreen(
             } else {
                 SettingsContent(
                     state = state,
+                    backupFeedback = backupFeedback,
                     onSetLoggingEnabled = onSetLoggingEnabled,
                     onSetAutoProbe = onSetAutoProbe,
                     onUpdateProbeConfig = onUpdateProbeConfig,
+                    onRequestExport = {
+                        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                        exportLauncher.launch("netwall-backup-$stamp.json")
+                    },
+                    onRequestImport = {
+                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    onDismissBackupFeedback = onDismissBackupFeedback,
                     onOpenVpnSettings = onOpenVpnSettings,
                     onOpenBatterySettings = onOpenBatterySettings
                 )
             }
         }
+    }
+
+    pendingImport?.let { pending ->
+        AlertDialog(
+            onDismissRequest = onDismissPendingImport,
+            title = { Text("שחזור הגדרות מגיבוי") },
+            text = {
+                Text(
+                    text = "בקובץ הגיבוי נמצאו ${pending.appRulesCount} חוקי אפליקציות ו־${pending.domainRulesCount} חוקי כתובות.\nשחזור הגיבוי יחליף את ההגדרות והחוקים הנוכחיים.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmImportBackup,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("confirm_import_backup_button")
+                ) {
+                    Text("שחזר והחלף")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissPendingImport,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Text("ביטול")
+                }
+            }
+        )
     }
 
     selectedEntry?.let { entry ->
@@ -507,9 +579,13 @@ private fun LogRowCard(
 @Composable
 private fun SettingsContent(
     state: FirewallUiState,
+    backupFeedback: BackupFeedback?,
     onSetLoggingEnabled: (Boolean) -> Unit,
     onSetAutoProbe: (Boolean) -> Unit,
     onUpdateProbeConfig: (String, String, String) -> Unit,
+    onRequestExport: () -> Unit,
+    onRequestImport: () -> Unit,
+    onDismissBackupFeedback: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
@@ -523,6 +599,78 @@ private fun SettingsContent(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("גיבוי ושחזור הגדרות", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "שמור את כל ההגדרות, חוקי האפליקציות ורשימות הכתובות לקובץ JSON, או שחזר מקובץ קיים.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (backupFeedback != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (backupFeedback.isSuccess) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.errorContainer
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = backupFeedback.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (backupFeedback.isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onDismissBackupFeedback,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "סגור הודעה",
+                                tint = if (backupFeedback.isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onRequestExport,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("export_backup_button")
+                    ) {
+                        Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("ייצוא לקובץ", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onRequestImport,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("import_backup_button")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("ייבוא מקובץ", maxLines = 1)
+                    }
+                }
+            }
+        }
+
         Card(
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)

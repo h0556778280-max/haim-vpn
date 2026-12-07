@@ -36,6 +36,8 @@ object FirewallIpcContract {
     const val METHOD_SET_DOMAIN_RULE_ENABLED = "set_domain_rule_enabled"
     const val METHOD_DELETE_DOMAIN_RULE = "delete_domain_rule"
     const val METHOD_CLEAR_LOGS = "clear_logs"
+    const val METHOD_EXPORT_BACKUP = "export_backup"
+    const val METHOD_IMPORT_BACKUP = "import_backup"
 
     const val KEY_OK = "ok"
     const val KEY_ADDED_COUNT = "added_count"
@@ -60,4 +62,7 @@ object FirewallIpcContract {
     const val KEY_LIST_TYPE = "list_type"
     const val KEY_SCOPE = "scope"
     const val KEY_ID = "id"
+    const val KEY_BACKUP_JSON = "backup_json"
+    const val KEY_APP_RULES_COUNT = "app_rules_count"
+    const val KEY_DOMAIN_RULES_COUNT = "domain_rules_count"
 }

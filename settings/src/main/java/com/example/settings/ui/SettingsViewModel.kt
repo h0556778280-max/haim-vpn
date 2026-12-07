@@ -2,6 +2,7 @@ package com.example.settings.ui
 
 import android.app.Application
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.settings.ipc.RemoteFirewallClient
@@ -21,12 +22,16 @@ import com.example.settings.model.LogGroupingMode
 import com.example.settings.model.NetworkContext
 import com.example.settings.model.VpnStats
 import com.example.settings.model.resolveEffectiveAppAction
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 data class AppWithRule(
     val app: InstalledAppInfo,
@@ -47,9 +52,26 @@ data class FirewallUiState(
     val isRefreshingApps: Boolean = false
 )
 
+data class BackupFeedback(
+    val isSuccess: Boolean,
+    val message: String
+)
+
+data class PendingBackupImport(
+    val rawJson: String,
+    val appRulesCount: Int,
+    val domainRulesCount: Int
+)
+
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     private val client = RemoteFirewallClient(application)
     private val _isRefreshingApps = MutableStateFlow(false)
+
+    private val _backupFeedback = MutableStateFlow<BackupFeedback?>(null)
+    val backupFeedback: StateFlow<BackupFeedback?> = _backupFeedback.asStateFlow()
+
+    private val _pendingImport = MutableStateFlow<PendingBackupImport?>(null)
+    val pendingImport: StateFlow<PendingBackupImport?> = _pendingImport.asStateFlow()
 
     val uiState: StateFlow<FirewallUiState> = combine(
         client.connectionState,
@@ -272,5 +294,108 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             client.updateProbeConfig(netfreeUrl, etrogHost, etrogKeywords)
         }
+    }
+
+    fun exportBackupToUri(uri: Uri) {
+        viewModelScope.launch {
+            val exportRes = client.exportBackupJson()
+            exportRes.fold(
+                onSuccess = { json ->
+                    val writeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(json.toByteArray(Charsets.UTF_8))
+                                out.flush()
+                            } ?: error("לא ניתן לפתוח את הקובץ לכתיבה")
+                        }
+                    }
+                    writeRes.fold(
+                        onSuccess = {
+                            val stateNow = uiState.value
+                            _backupFeedback.value = BackupFeedback(
+                                isSuccess = true,
+                                message = "הגיבוי נשמר בהצלחה (${stateNow.apps.count { it.rule != null }} חוקי אפליקציות, ${stateNow.domainRules.size} כתובות)."
+                            )
+                        },
+                        onFailure = { err ->
+                            _backupFeedback.value = BackupFeedback(
+                                isSuccess = false,
+                                message = err.message ?: "שגיאה בשמירת קובץ הגיבוי"
+                            )
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = false,
+                        message = err.message ?: "שגיאה בייצוא ההגדרות"
+                    )
+                }
+            )
+        }
+    }
+
+    fun prepareImportFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val readRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                        input.bufferedReader(Charsets.UTF_8).readText()
+                    } ?: error("לא ניתן לקרוא את הקובץ הנבחר")
+                    val root = JSONObject(raw)
+                    if (root.optString("format", "") != "netwall_backup") {
+                        error("קובץ זה אינו קובץ גיבוי תקין של חומת רשת")
+                    }
+                    val appCount = root.optJSONArray("appRules")?.length() ?: 0
+                    val domainCount = root.optJSONArray("domainRules")?.length() ?: 0
+                    PendingBackupImport(
+                        rawJson = raw,
+                        appRulesCount = appCount,
+                        domainRulesCount = domainCount
+                    )
+                }
+            }
+            readRes.fold(
+                onSuccess = { pending ->
+                    _pendingImport.value = pending
+                },
+                onFailure = { err ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = false,
+                        message = err.message ?: "קובץ הגיבוי אינו תקין"
+                    )
+                }
+            )
+        }
+    }
+
+    fun confirmImportBackup() {
+        val pending = _pendingImport.value ?: return
+        _pendingImport.value = null
+        viewModelScope.launch {
+            val res = client.importBackupJson(pending.rawJson)
+            res.fold(
+                onSuccess = { (appCount, domainCount) ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = true,
+                        message = "הגדרות שוחזרו בהצלחה ($appCount חוקי אפליקציות, $domainCount כתובות)."
+                    )
+                },
+                onFailure = { err ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = false,
+                        message = err.message ?: "שגיאה בייבוא ההגדרות"
+                    )
+                }
+            )
+        }
+    }
+
+    fun dismissPendingImport() {
+        _pendingImport.value = null
+    }
+
+    fun dismissBackupFeedback() {
+        _backupFeedback.value = null
     }
 }

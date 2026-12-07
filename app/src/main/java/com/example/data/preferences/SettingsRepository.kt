@@ -140,4 +140,44 @@ class SettingsRepository(private val context: Context) {
             it[Keys.ETROG_KEYWORDS] = etrogKeywords.trim().ifEmpty { "etrog,rimon,netspark" }
         }
     }
+
+    suspend fun applyImportedSettings(settings: FirewallSettings) {
+        val safeNewApp = if (settings.defaultNewAppAction == AppRuleAction.INHERIT) {
+            AppRuleAction.BLOCK
+        } else {
+            settings.defaultNewAppAction
+        }
+        val safeSysApp = if (settings.defaultSystemAppAction == AppRuleAction.INHERIT) {
+            AppRuleAction.BLOCK
+        } else {
+            settings.defaultSystemAppAction
+        }
+        val safeGlobalDomain = if (settings.globalDomainMode == DomainFilterMode.USE_GLOBAL) {
+            DomainFilterMode.WHITELIST_ONLY
+        } else {
+            settings.globalDomainMode
+        }
+
+        context.dataStore.edit { prefs ->
+            prefs[Keys.DEFAULT_NEW_APP_ACTION] = safeNewApp.name
+            prefs[Keys.DEFAULT_SYSTEM_APP_ACTION] = safeSysApp.name
+            prefs[Keys.GLOBAL_DOMAIN_MODE] = safeGlobalDomain.name
+            prefs[Keys.DOMAIN_MATCH_MODE] = settings.domainMatchMode.name
+            prefs[Keys.LOG_GROUPING_MODE] = settings.logGroupingMode.name
+            prefs[Keys.LOGGING_ENABLED] = settings.loggingEnabled
+            prefs[Keys.SHOW_SYSTEM_APPS] = settings.showSystemApps
+            prefs[Keys.AUTO_PROBE] = settings.autoProbeOnNetworkChange
+            prefs[Keys.NETFREE_PROBE_URL] = settings.netfreeProbeUrl.trim()
+                .ifEmpty { "https://api.internal.netfree.link/user/0" }
+            prefs[Keys.ETROG_PROBE_HOST] = settings.etrogProbeHost.trim()
+                .ifEmpty { "welcome.etrog.net.il" }
+            prefs[Keys.ETROG_KEYWORDS] = settings.etrogKeywords.trim()
+                .ifEmpty { "etrog,rimon,netspark" }
+            if (settings.manualProviderOverride == null) {
+                prefs.remove(Keys.MANUAL_PROVIDER)
+            } else {
+                prefs[Keys.MANUAL_PROVIDER] = settings.manualProviderOverride.name
+            }
+        }
+    }
 }

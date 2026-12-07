@@ -370,6 +370,22 @@ class FirewallControlProvider : ContentProvider() {
                         repo.clearLogs()
                         resolver?.notifyChange(FirewallIpcContract.URI_LOGS, null)
                     }
+                    FirewallIpcContract.METHOD_EXPORT_BACKUP -> {
+                        val json = repo.exportBackupJson()
+                        result.putString(FirewallIpcContract.KEY_BACKUP_JSON, json)
+                    }
+                    FirewallIpcContract.METHOD_IMPORT_BACKUP -> {
+                        val json = extras?.getString(FirewallIpcContract.KEY_BACKUP_JSON).orEmpty()
+                        if (json.isBlank()) {
+                            throw IllegalArgumentException("קובץ הגיבוי ריק")
+                        }
+                        val imported = repo.importBackupJson(json)
+                        result.putInt(FirewallIpcContract.KEY_APP_RULES_COUNT, imported.appRulesCount)
+                        result.putInt(FirewallIpcContract.KEY_DOMAIN_RULES_COUNT, imported.domainRulesCount)
+                        resolver?.notifyChange(FirewallIpcContract.URI_STATUS, null)
+                        resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
+                        resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                    }
                 }
             }
             if (!result.containsKey(FirewallIpcContract.KEY_OK)) {

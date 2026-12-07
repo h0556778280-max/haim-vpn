@@ -525,6 +525,36 @@ class RemoteFirewallClient(private val context: Context) {
         fetchLogs()
     }
 
+    suspend fun exportBackupJson(): Result<String> {
+        val bundle = callMethod(FirewallIpcContract.METHOD_EXPORT_BACKUP)
+            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "אין חיבור לאפליקציית ה-VPN"))
+        val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
+        val json = bundle.getString(FirewallIpcContract.KEY_BACKUP_JSON)
+        return if (ok && !json.isNullOrBlank()) {
+            Result.success(json)
+        } else {
+            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "ייצוא ההגדרות נכשל"))
+        }
+    }
+
+    suspend fun importBackupJson(json: String): Result<Pair<Int, Int>> {
+        val bundle = callMethod(FirewallIpcContract.METHOD_IMPORT_BACKUP, Bundle().apply {
+            putString(FirewallIpcContract.KEY_BACKUP_JSON, json)
+        }) ?: return Result.failure(IllegalStateException(_connectionError.value ?: "אין חיבור לאפליקציית ה-VPN"))
+
+        val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
+        return if (ok) {
+            fetchStatus()
+            fetchAppRules()
+            fetchDomainRules()
+            val appCount = bundle.getInt(FirewallIpcContract.KEY_APP_RULES_COUNT, 0)
+            val domainCount = bundle.getInt(FirewallIpcContract.KEY_DOMAIN_RULES_COUNT, 0)
+            Result.success(appCount to domainCount)
+        } else {
+            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "ייבוא ההגדרות נכשל"))
+        }
+    }
+
     private inline fun <reified T : Enum<T>> parseEnum(raw: String?, fallback: T): T {
         if (raw.isNullOrBlank()) return fallback
         return runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)

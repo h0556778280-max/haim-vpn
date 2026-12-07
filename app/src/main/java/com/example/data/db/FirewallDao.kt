@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -20,8 +21,14 @@ interface FirewallDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAppRule(rule: AppRuleEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAppRules(rules: List<AppRuleEntity>)
+
     @Query("DELETE FROM app_rules WHERE packageName = :packageName")
     suspend fun deleteAppRule(packageName: String)
+
+    @Query("DELETE FROM app_rules")
+    suspend fun clearAppRules()
 
     @Query("SELECT * FROM domain_rules ORDER BY createdAt DESC")
     fun observeAllDomainRules(): Flow<List<DomainRuleEntity>>
@@ -43,6 +50,17 @@ interface FirewallDao {
 
     @Query("DELETE FROM domain_rules WHERE pattern = :pattern AND listType = :listType AND ((packageName IS NULL AND :packageName IS NULL) OR packageName = :packageName)")
     suspend fun deleteDomainRuleByPattern(pattern: String, listType: com.example.data.model.DomainListType, packageName: String?)
+
+    @Query("DELETE FROM domain_rules")
+    suspend fun clearDomainRules()
+
+    @Transaction
+    suspend fun replaceAllRules(appRules: List<AppRuleEntity>, domainRules: List<DomainRuleEntity>) {
+        clearAppRules()
+        clearDomainRules()
+        if (appRules.isNotEmpty()) insertAppRules(appRules)
+        if (domainRules.isNotEmpty()) insertDomainRules(domainRules)
+    }
 
     @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")
     fun observeRecentLogs(limit: Int = 250): Flow<List<ConnectionLogEntity>>
