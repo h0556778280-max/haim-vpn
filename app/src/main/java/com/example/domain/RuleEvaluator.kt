@@ -16,7 +16,8 @@ import java.util.concurrent.atomic.AtomicReference
 enum class FlowVerdict {
     ALLOW,
     BLOCK,
-    DEFER_FOR_SNI
+    DEFER_FOR_SNI,
+    INSPECT_HTTPS_PATH
 }
 
 data class EvaluationResult(
@@ -139,7 +140,8 @@ class RuleEvaluator(private val ownPackageName: String) {
         domain: String?,
         destinationPort: Int,
         isTcpSynPhase: Boolean,
-        networkContext: NetworkContext
+        networkContext: NetworkContext,
+        path: String? = null
     ): EvaluationResult {
         val snap = snapshotRef.get()
         val (effectiveAction, domainMode) = resolveEffectiveAppAction(packageName, networkContext)
@@ -191,37 +193,135 @@ class RuleEvaluator(private val ownPackageName: String) {
                     scopeMatches(it.scope, networkContext)
                 }
 
-                val matchedBlacklist = allApplicable.firstOrNull {
-                    it.listType == DomainListType.BLACKLIST && domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                val hostBlacklist = allApplicable.filter {
+                    it.listType == DomainListType.BLACKLIST && it.pathPattern.isNullOrBlank()
                 }
-                if (matchedBlacklist != null) {
+                val matchedHostBlacklist = hostBlacklist.firstOrNull {
+                    domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                }
+                if (matchedHostBlacklist != null) {
                     return EvaluationResult(
                         verdict = FlowVerdict.BLOCK,
                         effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "רשימה שחורה (${matchedBlacklist.pattern})"
+                        reason = "רשימה שחורה (${matchedHostBlacklist.pattern})"
                     )
                 }
 
-                if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
-                    val matchedWhitelist = allApplicable.firstOrNull {
-                        it.listType == DomainListType.WHITELIST && domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                val pathBlacklist = allApplicable.filter {
+                    it.listType == DomainListType.BLACKLIST && !it.pathPattern.isNullOrBlank()
+                }
+                val hostWhitelist = allApplicable.filter {
+                    it.listType == DomainListType.WHITELIST && it.pathPattern.isNullOrBlank()
+                }
+                val pathWhitelist = allApplicable.filter {
+                    it.listType == DomainListType.WHITELIST && !it.pathPattern.isNullOrBlank()
+                }
+
+                // When the exact HTTP request path is already known (decrypted HTTPS or plaintext HTTP):
+                if (path != null) {
+                    val matchedPathBlacklist = pathBlacklist.firstOrNull {
+                        domainMatches(normalizedDomain, it.pattern, it.matchMode) &&
+                            pathMatches(path, it.pathPattern!!, it.includeSubpaths)
                     }
-                    return if (matchedWhitelist != null) {
-                        EvaluationResult(
-                            verdict = FlowVerdict.ALLOW,
+                    if (matchedPathBlacklist != null) {
+                        return EvaluationResult(
+                            verdict = FlowVerdict.BLOCK,
                             effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "רשימה לבנה (${matchedWhitelist.pattern})"
+                            reason = "רשימה שחורה (${formatRulePattern(matchedPathBlacklist)})"
                         )
-                    } else {
-                        EvaluationResult(
+                    }
+
+                    if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
+                        val matchedPathWhitelist = pathWhitelist.firstOrNull {
+                            domainMatches(normalizedDomain, it.pattern, it.matchMode) &&
+                                pathMatches(path, it.pathPattern!!, it.includeSubpaths)
+                        }
+                        val matchedHostWhitelist = if (matchedPathWhitelist == null) {
+                            hostWhitelist.firstOrNull { domainMatches(normalizedDomain, it.pattern, it.matchMode) }
+                        } else null
+
+                        val allowedRule = matchedPathWhitelist ?: matchedHostWhitelist
+                        return if (allowedRule != null) {
+                            EvaluationResult(
+                                verdict = FlowVerdict.ALLOW,
+                                effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                                reason = "רשימה לבנה (${formatRulePattern(allowedRule)})"
+                            )
+                        } else {
+                            EvaluationResult(
+                                verdict = FlowVerdict.BLOCK,
+                                effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                                reason = "לא ברשימה הלבנה ($normalizedDomain${normalizeRequestPath(path)})"
+                            )
+                        }
+                    }
+
+                    return EvaluationResult(
+                        verdict = FlowVerdict.ALLOW,
+                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                        reason = "מותר ($normalizedDomain${normalizeRequestPath(path)})"
+                    )
+                }
+
+                // Path is NOT yet known (DNS or TLS SNI stage).
+                // Trigger selective HTTPS decryption ONLY when a path rule makes this host ambiguous!
+                val anyMatchingPathBlacklist = pathBlacklist.any {
+                    domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                }
+
+                if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
+                    val matchedHostWhitelist = hostWhitelist.firstOrNull {
+                        domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                    }
+                    val anyMatchingPathWhitelist = pathWhitelist.any {
+                        domainMatches(normalizedDomain, it.pattern, it.matchMode)
+                    }
+
+                    if (matchedHostWhitelist == null && !anyMatchingPathWhitelist) {
+                        return EvaluationResult(
                             verdict = FlowVerdict.BLOCK,
                             effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
                             reason = "לא ברשימה הלבנה ($normalizedDomain)"
                         )
                     }
+
+                    val needsTlsPathInspection = !isTcpSynPhase &&
+                        destinationPort == 443 &&
+                        (anyMatchingPathBlacklist || (matchedHostWhitelist == null && anyMatchingPathWhitelist))
+
+                    if (needsTlsPathInspection) {
+                        return EvaluationResult(
+                            verdict = FlowVerdict.INSPECT_HTTPS_PATH,
+                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                            reason = "פענוח ממוקד לבדיקת נתיב ($normalizedDomain)"
+                        )
+                    }
+
+                    if (matchedHostWhitelist != null && !anyMatchingPathBlacklist) {
+                        return EvaluationResult(
+                            verdict = FlowVerdict.ALLOW,
+                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                            reason = "רשימה לבנה (${matchedHostWhitelist.pattern})"
+                        )
+                    }
+
+                    // Allow DNS/HTTP resolution for a host with path whitelist so TLS/HTTP path stage can decide
+                    return EvaluationResult(
+                        verdict = FlowVerdict.ALLOW,
+                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                        reason = "רשימה לבנה לפי נתיב ($normalizedDomain)"
+                    )
                 }
 
-                // BLACKLIST_ONLY mode and not blacklisted
+                // BLACKLIST_ONLY mode: only decrypt TLS on 443 if this specific host has a path blacklist rule
+                if (!isTcpSynPhase && destinationPort == 443 && anyMatchingPathBlacklist) {
+                    return EvaluationResult(
+                        verdict = FlowVerdict.INSPECT_HTTPS_PATH,
+                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                        reason = "פענוח ממוקד לבדיקת נתיב ($normalizedDomain)"
+                    )
+                }
+
                 return EvaluationResult(
                     verdict = FlowVerdict.ALLOW,
                     effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
@@ -264,11 +364,83 @@ class RuleEvaluator(private val ownPackageName: String) {
             if (slashIdx >= 0) {
                 s = s.substring(0, slashIdx)
             }
+            val queryIdx = s.indexOf('?')
+            if (queryIdx >= 0) {
+                s = s.substring(0, queryIdx)
+            }
             val colonIdx = s.indexOf(':')
             if (colonIdx >= 0) {
                 s = s.substring(0, colonIdx)
             }
             return s.trimEnd('.')
+        }
+
+        fun normalizePathPattern(rawPath: String?): String? {
+            if (rawPath.isNullOrBlank()) return null
+            var p = rawPath.trim()
+            val hashIdx = p.indexOf('#')
+            if (hashIdx >= 0) p = p.substring(0, hashIdx)
+            val queryIdx = p.indexOf('?')
+            if (queryIdx >= 0) p = p.substring(0, queryIdx)
+            p = p.trim()
+            if (p.isEmpty() || p == "/") return null
+            if (!p.startsWith('/')) p = "/$p"
+            while (p.length > 1 && p.endsWith('/')) {
+                p = p.dropLast(1)
+            }
+            return p
+        }
+
+        fun parseDomainAndPath(rawInput: String): Pair<String, String?>? {
+            var trimmed = rawInput.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) return null
+            val schemeIdx = trimmed.indexOf("://")
+            if (schemeIdx >= 0) {
+                trimmed = trimmed.substring(schemeIdx + 3)
+            }
+            val slashIdx = trimmed.indexOf('/')
+            val hostPart = if (slashIdx >= 0) trimmed.substring(0, slashIdx) else trimmed
+            val rawPathPart = if (slashIdx >= 0) trimmed.substring(slashIdx) else null
+            val host = normalizeDomain(hostPart)
+            if (host.isEmpty()) return null
+            val path = normalizePathPattern(rawPathPart)
+            return host to path
+        }
+
+        fun normalizeRequestPath(rawRequestPath: String): String {
+            var p = rawRequestPath.trim()
+            val hashIdx = p.indexOf('#')
+            if (hashIdx >= 0) p = p.substring(0, hashIdx)
+            val queryIdx = p.indexOf('?')
+            if (queryIdx >= 0) p = p.substring(0, queryIdx)
+            if (p.isEmpty()) return "/"
+            if (!p.startsWith('/')) p = "/$p"
+            while (p.length > 1 && p.endsWith('/')) {
+                p = p.dropLast(1)
+            }
+            return p
+        }
+
+        fun pathMatches(
+            rawRequestPath: String,
+            rawRulePath: String,
+            includeSubpaths: Boolean
+        ): Boolean {
+            val cleanRule = normalizePathPattern(rawRulePath) ?: return true
+            val cleanReq = normalizeRequestPath(rawRequestPath)
+            if (cleanReq.equals(cleanRule, ignoreCase = true)) return true
+            if (includeSubpaths) {
+                return cleanReq.startsWith("$cleanRule/", ignoreCase = true)
+            }
+            return false
+        }
+
+        fun formatRulePattern(rule: DomainRuleEntity): String {
+            return if (!rule.pathPattern.isNullOrBlank()) {
+                "${rule.pattern}${rule.pathPattern}"
+            } else {
+                rule.pattern
+            }
         }
 
         fun domainMatches(

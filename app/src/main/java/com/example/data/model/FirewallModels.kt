@@ -62,7 +62,8 @@ data class NetworkContext(
     val lastProbeTimestampMs: Long = 0L,
     val isManualProviderOverride: Boolean = false,
     val netfreeCertInstalled: Boolean = false,
-    val etrogCertInstalled: Boolean = false
+    val etrogCertInstalled: Boolean = false,
+    val localCaInstalled: Boolean = false
 )
 
 data class InstalledAppInfo(

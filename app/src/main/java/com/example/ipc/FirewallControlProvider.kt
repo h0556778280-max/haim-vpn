@@ -45,7 +45,7 @@ class FirewallControlProvider : ContentProvider() {
             runCatching {
                 val c = app.container
                 launch {
-                    FirewallVpnService.vpnStats.drop(1).conflate().collect {
+                    FirewallVpnService.vpnStats.collect {
                         resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
                         delay(250L)
                     }
@@ -99,6 +99,7 @@ class FirewallControlProvider : ContentProvider() {
         return when (uriMatcher.match(uri)) {
             CODE_STATUS -> {
                 val stats = FirewallVpnService.vpnStats.value
+                c.networkDetector.refreshCaCertStatus()
                 val net = c.networkDetector.networkContext.value
                 val set = c.ruleEvaluator.getCurrentSettings()
                 val cursor = MatrixCursor(STATUS_COLUMNS, 1)
@@ -123,6 +124,7 @@ class FirewallControlProvider : ContentProvider() {
                         if (net.isManualProviderOverride) 1 else 0,
                         if (net.netfreeCertInstalled) 1 else 0,
                         if (net.etrogCertInstalled) 1 else 0,
+                        if (net.localCaInstalled) 1 else 0,
                         if (set.vpnDesiredEnabled) 1 else 0,
                         set.defaultNewAppAction.name,
                         set.defaultSystemAppAction.name,
@@ -185,6 +187,8 @@ class FirewallControlProvider : ContentProvider() {
                         arrayOf<Any?>(
                             d.id,
                             d.pattern,
+                            d.pathPattern,
+                            if (d.includeSubpaths) 1 else 0,
                             d.listType.name,
                             d.scope.name,
                             d.matchMode.name,
@@ -341,7 +345,8 @@ class FirewallControlProvider : ContentProvider() {
                         val scope = enumArg<ConditionScope>(extras, FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS
                         val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE
                         val pkg = extras?.getString(FirewallIpcContract.KEY_PACKAGE_NAME)
-                        val added = repo.addDomainRule(pattern, listType, scope, matchMode, pkg)
+                        val includeSubpaths = extras?.getBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, true) ?: true
+                        val added = repo.addDomainRule(pattern, listType, scope, matchMode, pkg, includeSubpaths)
                         result.putBoolean(FirewallIpcContract.KEY_OK, added)
                         resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
@@ -353,7 +358,8 @@ class FirewallControlProvider : ContentProvider() {
                         val scope = enumArg<ConditionScope>(extras, FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS
                         val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE
                         val pkg = extras?.getString(FirewallIpcContract.KEY_PACKAGE_NAME)
-                        val count = repo.addDomainRulesBulk(raw, listType, scope, matchMode, pkg)
+                        val includeSubpaths = extras?.getBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, true) ?: true
+                        val count = repo.addDomainRulesBulk(raw, listType, scope, matchMode, pkg, includeSubpaths)
                         result.putInt(FirewallIpcContract.KEY_ADDED_COUNT, count)
                         resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
@@ -371,6 +377,14 @@ class FirewallControlProvider : ContentProvider() {
                         val matchMode = enumArg<DomainMatchMode>(extras, FirewallIpcContract.KEY_MATCH_MODE)
                         if (id >= 0L && matchMode != null) {
                             repo.setDomainRuleMatchMode(id, matchMode)
+                            resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                        }
+                    }
+                    FirewallIpcContract.METHOD_SET_DOMAIN_RULE_INCLUDE_SUBPATHS -> {
+                        val id = extras?.getLong(FirewallIpcContract.KEY_ID, -1L) ?: -1L
+                        val includeSubpaths = extras?.getBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, true) ?: true
+                        if (id >= 0L) {
+                            repo.setDomainRuleIncludeSubpaths(id, includeSubpaths)
                             resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
                         }
                     }
@@ -400,6 +414,13 @@ class FirewallControlProvider : ContentProvider() {
                         resolver?.notifyChange(FirewallIpcContract.URI_STATUS, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
                         resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                    }
+                    FirewallIpcContract.METHOD_GET_CA_CERT -> {
+                        val certDer = c.localCaManager.exportCaCertificateDer()
+                        val installed = c.networkDetector.refreshCaCertStatus()
+                        result.putByteArray(FirewallIpcContract.KEY_CERT_BYTES, certDer)
+                        result.putBoolean(FirewallIpcContract.KEY_CA_INSTALLED, installed)
+                        resolver?.notifyChange(FirewallIpcContract.URI_STATUS, null)
                     }
                 }
             }
@@ -435,7 +456,7 @@ class FirewallControlProvider : ContentProvider() {
             "allowed_packets", "blocked_packets", "bytes_forwarded", "last_error",
             "net_transport", "net_provider", "net_connected", "net_carrier", "net_iface",
             "net_dns", "net_probe_summary", "net_probe_ts", "net_manual_override",
-            "net_nf_cert", "net_etrog_cert",
+            "net_nf_cert", "net_etrog_cert", "net_local_ca_installed",
             "set_vpn_desired", "set_default_new_app", "set_default_system_app",
             "set_global_domain_mode", "set_logging_enabled", "set_show_system_apps",
             "set_auto_probe", "set_nf_url", "set_etrog_host", "set_etrog_keywords",
@@ -450,7 +471,8 @@ class FirewallControlProvider : ContentProvider() {
         )
 
         val DOMAIN_RULES_COLUMNS = arrayOf(
-            "id", "pattern", "list_type", "scope", "match_mode", "package_name", "enabled", "created_at"
+            "id", "pattern", "path_pattern", "include_subpaths", "list_type", "scope",
+            "match_mode", "package_name", "enabled", "created_at"
         )
 
         val LOGS_COLUMNS = arrayOf(

@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -38,6 +39,7 @@ import com.example.settings.model.AppRuleAction
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.DomainFilterMode
 import com.example.settings.model.DomainMatchMode
+import com.example.settings.model.DomainRuleEntity
 import com.example.settings.model.FilterProvider
 import com.example.settings.model.NetworkTransport
 import androidx.compose.ui.platform.testTag
@@ -264,6 +266,71 @@ fun DomainMatchModeToggle(
             ) {
                 Text(
                     text = mode.shortHebrewLabel(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+fun inputContainsUrlPath(raw: String): Boolean {
+    var trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    val schemeIdx = trimmed.indexOf("://")
+    if (schemeIdx >= 0) trimmed = trimmed.substring(schemeIdx + 3)
+    val slashIdx = trimmed.indexOf('/')
+    if (slashIdx < 0) return false
+    val pathPart = trimmed.substring(slashIdx + 1).substringBefore('?').substringBefore('#').trim()
+    return pathPart.isNotEmpty()
+}
+
+fun DomainRuleEntity.fullRuleDisplay(): String {
+    return if (!pathPattern.isNullOrBlank()) "$pattern$pathPattern" else pattern
+}
+
+@Composable
+fun SubpathMatchToggle(
+    includeSubpaths: Boolean,
+    onSelect: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    testTagPrefix: String = "subpath_mode"
+) {
+    val options = listOf(
+        true to "כולל כתובות מתחת",
+        false to "נתיב זה בלבד"
+    )
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        options.forEach { (value, label) ->
+            val isSelected = value == includeSubpaths
+            val tint = if (value) {
+                MaterialTheme.colorScheme.tertiary
+            } else {
+                MaterialTheme.colorScheme.secondary
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isSelected) tint.copy(alpha = 0.22f) else Color.Transparent)
+                    .clickable(role = Role.RadioButton) { onSelect(value) }
+                    .testTag("${testTagPrefix}_${if (value) "subpaths" else "exact"}")
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,

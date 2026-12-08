@@ -58,6 +58,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.ui.text.style.TextDirection
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.DomainListType
@@ -68,9 +70,11 @@ import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.PendingBackupImport
 import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.SubpathMatchToggle
 import com.example.settings.ui.components.formatTimeOnly
 import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
+import com.example.settings.ui.components.inputContainsUrlPath
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,11 +94,11 @@ private val MULTI_PART_SLDS = setOf(
 )
 
 private fun extractBaseDomainOrIp(domain: String?, ip: String): String {
-    val raw = domain?.trim()?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return ip
-    if (':' in raw) return raw // IPv6
-    val parts = raw.split('.').filter { it.isNotEmpty() }
-    if (parts.all { part -> part.all { it.isDigit() } }) return raw // IPv4
-    if (parts.size <= 2) return raw
+    val hostOnly = domain?.trim()?.substringBefore('/')?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return ip
+    if (':' in hostOnly) return hostOnly // IPv6
+    val parts = hostOnly.split('.').filter { it.isNotEmpty() }
+    if (parts.all { part -> part.all { it.isDigit() } }) return hostOnly // IPv4
+    if (parts.size <= 2) return hostOnly
     val tld = parts.last()
     val sld = parts[parts.size - 2]
     return if (tld.length == 2 && sld in MULTI_PART_SLDS && parts.size >= 3) {
@@ -109,7 +113,7 @@ fun LogsAndSettingsScreen(
     state: FirewallUiState,
     backupFeedback: BackupFeedback?,
     pendingImport: PendingBackupImport?,
-    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
+    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?, Boolean) -> Unit,
     onClearLogs: () -> Unit,
     onSetLogGroupingMode: (LogGroupingMode) -> Unit,
     onSetLoggingEnabled: (Boolean) -> Unit,
@@ -120,6 +124,8 @@ fun LogsAndSettingsScreen(
     onConfirmImportBackup: () -> Unit,
     onDismissPendingImport: () -> Unit,
     onDismissBackupFeedback: () -> Unit,
+    onInstallCaCert: () -> Unit,
+    onExportCaCert: (Uri) -> Unit,
     onOpenVpnSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -138,6 +144,12 @@ fun LogsAndSettingsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) onImportBackupUri(uri)
+    }
+
+    val saveCaCertLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-x509-ca-cert")
+    ) { uri ->
+        if (uri != null) onExportCaCert(uri)
     }
 
     Column(
@@ -376,6 +388,8 @@ fun LogsAndSettingsScreen(
                         importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                     },
                     onDismissBackupFeedback = onDismissBackupFeedback,
+                    onInstallCaCert = onInstallCaCert,
+                    onSaveCaCert = { saveCaCertLauncher.launch("netwall-ca.crt") },
                     onOpenVpnSettings = onOpenVpnSettings,
                     onOpenBatterySettings = onOpenBatterySettings
                 )
@@ -420,14 +434,21 @@ fun LogsAndSettingsScreen(
         val baseOption = entry.groupedBaseDomain?.takeIf { !log.domain.isNullOrBlank() && it != log.domain.lowercase() }
         var useBaseDomain by remember(entry.key) { mutableStateOf(baseOption != null) }
         var selectedRuleMatchMode by remember(entry.key) { mutableStateOf(DomainMatchMode.FLEXIBLE) }
+        var selectedIncludeSubpaths by remember(entry.key) { mutableStateOf(true) }
         val targetDomainForRule = if (useBaseDomain && baseOption != null) baseOption else log.domain
+        val hasPathTarget = remember(targetDomainForRule) {
+            targetDomainForRule != null && inputContainsUrlPath(targetDomainForRule)
+        }
 
         AlertDialog(
             onDismissRequest = { selectedEntry = null },
             title = { Text(log.appLabel) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("יעד: $host:${log.destinationPort}", style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        "יעד: $host:${log.destinationPort}",
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr)
+                    )
                     if (entry.count > 1) {
                         Text("מופעים מקובצים: ${entry.count} (${entry.displayTarget})", style = MaterialTheme.typography.bodySmall)
                     }
@@ -459,6 +480,14 @@ fun LogsAndSettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (hasPathTarget) {
+                            SubpathMatchToggle(
+                                includeSubpaths = selectedIncludeSubpaths,
+                                onSelect = { selectedIncludeSubpaths = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTagPrefix = "log_dialog_subpath_mode"
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -470,7 +499,8 @@ fun LogsAndSettingsScreen(
                                         DomainListType.BLACKLIST,
                                         ConditionScope.ALWAYS,
                                         selectedRuleMatchMode,
-                                        log.packageName
+                                        log.packageName,
+                                        selectedIncludeSubpaths
                                     )
                                     selectedEntry = null
                                 },
@@ -486,7 +516,8 @@ fun LogsAndSettingsScreen(
                                         DomainListType.WHITELIST,
                                         ConditionScope.ALWAYS,
                                         selectedRuleMatchMode,
-                                        log.packageName
+                                        log.packageName,
+                                        selectedIncludeSubpaths
                                     )
                                     selectedEntry = null
                                 },
@@ -506,7 +537,8 @@ fun LogsAndSettingsScreen(
                                         DomainListType.BLACKLIST,
                                         ConditionScope.ALWAYS,
                                         selectedRuleMatchMode,
-                                        null
+                                        null,
+                                        selectedIncludeSubpaths
                                     )
                                     selectedEntry = null
                                 },
@@ -521,7 +553,8 @@ fun LogsAndSettingsScreen(
                                         DomainListType.WHITELIST,
                                         ConditionScope.ALWAYS,
                                         selectedRuleMatchMode,
-                                        null
+                                        null,
+                                        selectedIncludeSubpaths
                                     )
                                     selectedEntry = null
                                 },
@@ -625,6 +658,8 @@ private fun SettingsContent(
     onRequestExport: () -> Unit,
     onRequestImport: () -> Unit,
     onDismissBackupFeedback: () -> Unit,
+    onInstallCaCert: () -> Unit,
+    onSaveCaCert: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
@@ -705,6 +740,64 @@ private fun SettingsContent(
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
                         Text("ייבוא מקובץ", maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = null,
+                            tint = if (state.networkContext.localCaInstalled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text("תעודת אבטחה לסינון נתיב (URL)", style = MaterialTheme.typography.titleMedium)
+                    }
+                    StatusPill(
+                        text = if (state.networkContext.localCaInstalled) "מותקנת ✓" else "לא מותקנת",
+                        color = if (state.networkContext.localCaInstalled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                    )
+                }
+                Text(
+                    text = "נדרשת אך ורק כאשר מוגדר כלל לפי נתיב מדויק ב-HTTPS (למשל S.H/GG/RR). שאר האתרים אינם מפוענחים כלל.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onInstallCaCert,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("install_ca_cert_settings_btn")
+                    ) {
+                        Text("התקן תעודה", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onSaveCaCert,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("save_ca_cert_settings_btn")
+                    ) {
+                        Text("שמור קובץ .crt", maxLines = 1)
                     }
                 }
             }

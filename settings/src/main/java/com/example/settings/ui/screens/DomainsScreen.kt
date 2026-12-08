@@ -54,6 +54,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDirection
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.DomainListType
 import com.example.settings.model.DomainMatchMode
@@ -62,26 +68,42 @@ import com.example.settings.model.InstalledAppInfo
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.SubpathMatchToggle
+import com.example.settings.ui.components.fullRuleDisplay
 import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
+import com.example.settings.ui.components.inputContainsUrlPath
 
 @Composable
 fun DomainsScreen(
     state: FirewallUiState,
-    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
-    onAddDomainsBulk: (String, DomainListType, ConditionScope, DomainMatchMode, String?) -> Unit,
+    onAddDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String?, Boolean) -> Unit,
+    onAddDomainsBulk: (String, DomainListType, ConditionScope, DomainMatchMode, String?, Boolean) -> Unit,
     onToggleDomainRule: (Long, Boolean) -> Unit,
     onSetDomainRuleMatchMode: (Long, DomainMatchMode) -> Unit,
+    onSetDomainRuleIncludeSubpaths: (Long, Boolean) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
+    onInstallCaCert: () -> Unit,
+    onExportCaCert: (Uri) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var selectedScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
     var selectedMatchMode by remember { mutableStateOf(DomainMatchMode.FLEXIBLE) }
+    var selectedIncludeSubpaths by remember { mutableStateOf(true) }
     var selectedTargetPkg by remember { mutableStateOf<String?>(null) }
     var showAppPicker by remember { mutableStateOf(false) }
     var domainInput by remember { mutableStateOf("") }
     var showBulkDialog by remember { mutableStateOf(false) }
+    val hasPathInput = remember(domainInput) { inputContainsUrlPath(domainInput) }
+    val hasActivePathRules = remember(state.domainRules) {
+        state.domainRules.any { it.enabled && !it.pathPattern.isNullOrBlank() }
+    }
+    val saveCaCertLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-x509-ca-cert")
+    ) { uri ->
+        if (uri != null) onExportCaCert(uri)
+    }
 
     val appLabelsByPkg = remember(state.apps) {
         state.apps.associate { it.app.packageName to it.app.label }
@@ -178,7 +200,8 @@ fun DomainsScreen(
                 OutlinedTextField(
                     value = domainInput,
                     onValueChange = { domainInput = it },
-                    placeholder = { Text("דוגמה: *.whatsapp.net") },
+                    placeholder = { Text("דוגמה: *.whatsapp.net או s.h/gg/rr") },
+                    textStyle = TextStyle(textDirection = TextDirection.Ltr),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -193,7 +216,8 @@ fun DomainsScreen(
                                 selectedListType,
                                 selectedScope,
                                 selectedMatchMode,
-                                selectedTargetPkg
+                                selectedTargetPkg,
+                                selectedIncludeSubpaths
                             )
                             domainInput = ""
                         }
@@ -240,6 +264,26 @@ fun DomainsScreen(
                 )
             }
 
+            if (hasPathInput) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SubpathMatchToggle(
+                        includeSubpaths = selectedIncludeSubpaths,
+                        onSelect = { selectedIncludeSubpaths = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTagPrefix = "new_domain_subpath_mode"
+                    )
+                    Text(
+                        text = if (selectedIncludeSubpaths) {
+                            "סינון נתיב (URL): יחול על הנתיב המדויק וגם על כל הכתובות שמתחתיו (למשל /GG/RR/...)"
+                        } else {
+                            "סינון נתיב (URL): יחול על הנתיב המדויק בלבד ללא כתובות המשך מתחתיו"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -253,6 +297,65 @@ fun DomainsScreen(
                         label = { Text(scope.hebrewLabel()) },
                         modifier = Modifier.testTag("scope_chip_${scope.name.lowercase()}")
                     )
+                }
+            }
+
+            if (hasActivePathRules && !state.networkContext.localCaInstalled) {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "נדרשת תעודת אבטחה לבדיקת נתיב ב-HTTPS",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = "הסינון מפענח רק את הדומיינים עם כלל נתיב (לא דומיינים אחרים). יש להתקין את תעודת NetWall במכשיר.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onInstallCaCert,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("install_ca_cert_banner_btn")
+                            ) {
+                                Text("התקן תעודה", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { saveCaCertLauncher.launch("netwall-ca.crt") },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("save_ca_cert_banner_btn")
+                            ) {
+                                Text("שמור .crt", maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -300,6 +403,7 @@ fun DomainsScreen(
                             appLabel = appLabel,
                             onToggle = { enabled -> onToggleDomainRule(rule.id, enabled) },
                             onChangeMatchMode = { mode -> onSetDomainRuleMatchMode(rule.id, mode) },
+                            onChangeIncludeSubpaths = { inc -> onSetDomainRuleIncludeSubpaths(rule.id, inc) },
                             onDelete = { onDeleteDomainRule(rule.id) }
                         )
                     }
@@ -313,10 +417,11 @@ fun DomainsScreen(
             listType = selectedListType,
             scope = selectedScope,
             initialMatchMode = selectedMatchMode,
+            initialIncludeSubpaths = selectedIncludeSubpaths,
             targetLabel = selectedTargetLabel,
             onDismiss = { showBulkDialog = false },
-            onConfirm = { text, mode ->
-                onAddDomainsBulk(text, selectedListType, selectedScope, mode, selectedTargetPkg)
+            onConfirm = { text, mode, inc ->
+                onAddDomainsBulk(text, selectedListType, selectedScope, mode, selectedTargetPkg, inc)
                 showBulkDialog = false
             }
         )
@@ -341,6 +446,7 @@ private fun DomainRuleCard(
     appLabel: String?,
     onToggle: (Boolean) -> Unit,
     onChangeMatchMode: (DomainMatchMode) -> Unit,
+    onChangeIncludeSubpaths: (Boolean) -> Unit,
     onDelete: () -> Unit
 ) {
     val accent = if (rule.listType == DomainListType.WHITELIST) {
@@ -348,6 +454,8 @@ private fun DomainRuleCard(
     } else {
         MaterialTheme.colorScheme.error
     }
+    val hasPath = !rule.pathPattern.isNullOrBlank()
+    val fullDisplay = rule.fullRuleDisplay()
 
     Card(
         shape = RoundedCornerShape(14.dp),
@@ -370,15 +478,21 @@ private fun DomainRuleCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = rule.pattern,
-                        style = MaterialTheme.typography.labelSmall,
+                        text = fullDisplay,
+                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
                         color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         StatusPill(text = rule.scope.hebrewLabel(), color = accent)
+                        if (hasPath) {
+                            StatusPill(text = "נתיב מדויק (URL)", color = MaterialTheme.colorScheme.tertiary)
+                        }
                         if (appLabel != null) {
                             StatusPill(text = appLabel, color = MaterialTheme.colorScheme.secondary)
                         } else {
@@ -396,7 +510,7 @@ private fun DomainRuleCard(
                 ) {
                     Icon(
                         imageVector = Icons.Default.Delete,
-                        contentDescription = "מחק ${rule.pattern}",
+                        contentDescription = "מחק $fullDisplay",
                         tint = MaterialTheme.colorScheme.error
                     )
                 }
@@ -407,6 +521,14 @@ private fun DomainRuleCard(
                 modifier = Modifier.fillMaxWidth(),
                 testTagPrefix = "rule_match_mode_${rule.id}"
             )
+            if (hasPath) {
+                SubpathMatchToggle(
+                    includeSubpaths = rule.includeSubpaths,
+                    onSelect = onChangeIncludeSubpaths,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagPrefix = "rule_subpath_mode_${rule.id}"
+                )
+            }
         }
     }
 }
@@ -501,12 +623,14 @@ private fun BulkDomainDialog(
     listType: DomainListType,
     scope: ConditionScope,
     initialMatchMode: DomainMatchMode,
+    initialIncludeSubpaths: Boolean,
     targetLabel: String,
     onDismiss: () -> Unit,
-    onConfirm: (String, DomainMatchMode) -> Unit
+    onConfirm: (String, DomainMatchMode, Boolean) -> Unit
 ) {
     var bulkText by remember { mutableStateOf("") }
     var bulkMatchMode by remember(initialMatchMode) { mutableStateOf(initialMatchMode) }
+    var bulkIncludeSubpaths by remember(initialIncludeSubpaths) { mutableStateOf(initialIncludeSubpaths) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -531,10 +655,19 @@ private fun BulkDomainDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (inputContainsUrlPath(bulkText)) {
+                    SubpathMatchToggle(
+                        includeSubpaths = bulkIncludeSubpaths,
+                        onSelect = { bulkIncludeSubpaths = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTagPrefix = "bulk_subpath_mode"
+                    )
+                }
                 OutlinedTextField(
                     value = bulkText,
                     onValueChange = { bulkText = it },
-                    placeholder = { Text("example.com\n*.gov.il\napi.mybank.co.il") },
+                    placeholder = { Text("example.com\n*.gov.il\ns.h/gg/rr") },
+                    textStyle = TextStyle(textDirection = TextDirection.Ltr),
                     minLines = 5,
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth()
@@ -543,7 +676,7 @@ private fun BulkDomainDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(bulkText, bulkMatchMode) },
+                onClick = { onConfirm(bulkText, bulkMatchMode, bulkIncludeSubpaths) },
                 enabled = bulkText.isNotBlank()
             ) {
                 Text("ייבא")

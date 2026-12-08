@@ -280,14 +280,16 @@ class FirewallRepository(
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
-        packageName: String? = null
+        packageName: String? = null,
+        includeSubpaths: Boolean = true
     ): Boolean {
-        val normalized = RuleEvaluator.normalizeDomain(rawPattern)
-        if (normalized.isEmpty()) return false
+        val (host, path) = RuleEvaluator.parseDomainAndPath(rawPattern) ?: return false
         val targetPkg = packageName?.takeIf { it.isNotBlank() }
         dao.insertDomainRule(
             DomainRuleEntity(
-                pattern = normalized,
+                pattern = host,
+                pathPattern = path,
+                includeSubpaths = includeSubpaths,
                 listType = listType,
                 scope = scope,
                 matchMode = matchMode,
@@ -306,16 +308,18 @@ class FirewallRepository(
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
-        packageName: String? = null
+        packageName: String? = null,
+        includeSubpaths: Boolean = true
     ): Int {
         val targetPkg = packageName?.takeIf { it.isNotBlank() }
         val rules = rawLines.lines()
-            .map { RuleEvaluator.normalizeDomain(it) }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .distinct()
-            .map { pattern ->
+            .mapNotNull { RuleEvaluator.parseDomainAndPath(it) }
+            .distinctBy { it.first to it.second }
+            .map { (host, path) ->
                 DomainRuleEntity(
-                    pattern = pattern,
+                    pattern = host,
+                    pathPattern = path,
+                    includeSubpaths = includeSubpaths,
                     listType = listType,
                     scope = scope,
                     matchMode = matchMode,
@@ -367,6 +371,10 @@ class FirewallRepository(
 
     suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
         dao.setDomainRuleMatchMode(id, matchMode)
+    }
+
+    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
+        dao.setDomainRuleIncludeSubpaths(id, includeSubpaths)
     }
 
     suspend fun deleteDomainRule(id: Long) {

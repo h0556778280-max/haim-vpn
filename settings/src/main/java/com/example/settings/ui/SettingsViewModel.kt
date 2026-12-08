@@ -192,10 +192,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
-        packageName: String? = null
+        packageName: String? = null,
+        includeSubpaths: Boolean = true
     ) {
         viewModelScope.launch {
-            client.addDomainRule(pattern, listType, scope, matchMode, packageName)
+            client.addDomainRule(pattern, listType, scope, matchMode, packageName, includeSubpaths)
         }
     }
 
@@ -204,10 +205,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         listType: DomainListType,
         scope: ConditionScope = ConditionScope.ALWAYS,
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
-        packageName: String? = null
+        packageName: String? = null,
+        includeSubpaths: Boolean = true
     ) {
         viewModelScope.launch {
-            client.addDomainRulesBulk(rawLines, listType, scope, matchMode, packageName)
+            client.addDomainRulesBulk(rawLines, listType, scope, matchMode, packageName, includeSubpaths)
         }
     }
 
@@ -220,6 +222,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
         viewModelScope.launch {
             client.setDomainRuleMatchMode(id, matchMode)
+        }
+    }
+
+    fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
+        viewModelScope.launch {
+            client.setDomainRuleIncludeSubpaths(id, includeSubpaths)
         }
     }
 
@@ -408,5 +416,56 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissBackupFeedback() {
         _backupFeedback.value = null
+    }
+
+    fun fetchCaCertForInstall(onResult: (ByteArray) -> Unit) {
+        viewModelScope.launch {
+            client.fetchCaCertDer().fold(
+                onSuccess = { bytes -> onResult(bytes) },
+                onFailure = { err ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = false,
+                        message = err.message ?: "שגיאה בטעינת תעודת האבטחה"
+                    )
+                }
+            )
+        }
+    }
+
+    fun exportCaCertToUri(uri: Uri) {
+        viewModelScope.launch {
+            client.fetchCaCertDer().fold(
+                onSuccess = { bytes ->
+                    val writeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(bytes)
+                                out.flush()
+                            } ?: error("לא ניתן לשמור את קובץ התעודה")
+                        }
+                    }
+                    writeRes.fold(
+                        onSuccess = {
+                            _backupFeedback.value = BackupFeedback(
+                                isSuccess = true,
+                                message = "קובץ התעודה נשמר! בהגדרות אנדרואיד > אבטחה > הצפנה ואישורים > התקן תעודה > אישור CA בחר את הקובץ שנשמר."
+                            )
+                        },
+                        onFailure = { err ->
+                            _backupFeedback.value = BackupFeedback(
+                                isSuccess = false,
+                                message = err.message ?: "שגיאה בשמירת התעודה"
+                            )
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _backupFeedback.value = BackupFeedback(
+                        isSuccess = false,
+                        message = err.message ?: "שגיאה ביצירת התעודה"
+                    )
+                }
+            )
+        }
     }
 }

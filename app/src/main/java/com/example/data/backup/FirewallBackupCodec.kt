@@ -61,6 +61,8 @@ object FirewallBackupCodec {
             "domainRules" to domainRules.map { rule ->
                 linkedMapOf<String, Any?>(
                     "pattern" to rule.pattern,
+                    "pathPattern" to rule.pathPattern,
+                    "includeSubpaths" to rule.includeSubpaths,
                     "listType" to rule.listType.name,
                     "scope" to rule.scope.name,
                     "matchMode" to rule.matchMode.name,
@@ -158,13 +160,19 @@ object FirewallBackupCodec {
         for (item in rawDomainRules) {
             @Suppress("UNCHECKED_CAST")
             val obj = item as? Map<String, Any?> ?: continue
-            val normalizedPattern = RuleEvaluator.normalizeDomain((obj["pattern"] as? String).orEmpty())
-            if (normalizedPattern.isEmpty()) continue
+            val rawPattern = (obj["pattern"] as? String).orEmpty()
+            val explicitPath = RuleEvaluator.normalizePathPattern(obj["pathPattern"] as? String)
+            val parsed = RuleEvaluator.parseDomainAndPath(rawPattern) ?: continue
+            val normalizedPattern = parsed.first
+            val finalPath = explicitPath ?: parsed.second
+            val includeSubpaths = obj["includeSubpaths"] as? Boolean ?: true
             val pkg = (obj["packageName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             parsedDomainRules.add(
                 DomainRuleEntity(
                     id = 0L,
                     pattern = normalizedPattern,
+                    pathPattern = finalPath,
+                    includeSubpaths = includeSubpaths,
                     listType = parseEnum(obj["listType"] as? String, DomainListType.BLACKLIST),
                     scope = parseEnum(obj["scope"] as? String, ConditionScope.ALWAYS),
                     matchMode = parseEnum(obj["matchMode"] as? String, parsedSettings.domainMatchMode),

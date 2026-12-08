@@ -11,6 +11,8 @@ data class DomainRuleEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0L,
     val pattern: String,
+    val pathPattern: String? = null,
+    val includeSubpaths: Boolean = true,
     val listType: DomainListType,
     val scope: ConditionScope = ConditionScope.ALWAYS,
     val matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,

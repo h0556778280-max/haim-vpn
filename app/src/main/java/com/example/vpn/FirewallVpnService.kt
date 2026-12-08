@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,11 +13,13 @@ import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.NetWallApp
 import com.example.R
 import com.example.data.model.VpnStats
+import com.example.ipc.FirewallIpcContract
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,10 +50,36 @@ class FirewallVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
+        startForegroundNotification()
+        cancelReviveAlarm(this)
+
+        val action = intent?.action
+        val isReviveOrSticky = intent == null || action == ACTION_REVIVE
+
+        // Never tear down an already-healthy TUN session on sticky/revive/duplicate intents
+        if (tunInterface != null && sessionEngine != null) {
+            isEngineRunningFlag = true
+            return START_STICKY
+        }
+
+        if (isReviveOrSticky) {
+            serviceScope.launch {
+                val desired = runCatching {
+                    (application as NetWallApp).container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
+                }.getOrDefault(false)
+                if (desired) {
+                    if (tunInterface == null || sessionEngine == null) {
+                        startVpn(isAlwaysOn = true)
+                    }
+                } else {
+                    stopVpn(userRequested = false)
+                }
+            }
+            return START_STICKY
+        }
+
         val isExplicitStart = intent?.getBooleanExtra(EXTRA_EXPLICIT_START, false) == true
         val isAlwaysOn = !isExplicitStart
-
-        startForegroundNotification()
         startVpn(isAlwaysOn = isAlwaysOn)
         return START_STICKY
     }
@@ -102,27 +131,35 @@ class FirewallVpnService : VpnService() {
         val fd = try {
             builder.establish()
         } catch (e: Exception) {
+            isEngineRunningFlag = false
             _vpnStats.value = VpnStats(isRunning = false, lastError = e.message)
+            notifyStatusChanged()
             stopSelf()
             return
         }
 
         if (fd == null) {
+            isEngineRunningFlag = false
             _vpnStats.value = VpnStats(isRunning = false, lastError = "לא אושרה הרשאת VPN")
+            notifyStatusChanged()
             stopSelf()
             return
         }
 
         tunInterface = fd
+        isEngineRunningFlag = true
         val engine = TunSessionEngine(
             vpnService = this,
             tunFd = fd,
             connectivityManager = connectivityManager,
             repository = container.repository,
             networkDetector = container.networkDetector,
+            localCaManager = container.localCaManager,
             isAlwaysOn = isAlwaysOn
         )
         sessionEngine = engine
+        _vpnStats.value = VpnStats(isRunning = true, isAlwaysOnDetected = isAlwaysOn)
+        notifyStatusChanged()
         engine.start()
 
         serviceScope.launch {
@@ -138,6 +175,8 @@ class FirewallVpnService : VpnService() {
     }
 
     private fun stopVpn(userRequested: Boolean) {
+        isEngineRunningFlag = false
+        cancelReviveAlarm(this)
         val app = application as NetWallApp
         app.container.networkDetector.setSocketProtector(null)
         tearDownEngine()
@@ -147,6 +186,7 @@ class FirewallVpnService : VpnService() {
             }
         }
         _vpnStats.value = VpnStats(isRunning = false)
+        notifyStatusChanged()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -158,6 +198,16 @@ class FirewallVpnService : VpnService() {
         sessionEngine = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        isEngineRunningFlag = false
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep VPN alive across recent-apps swipe. Refresh foreground state and arm
+        // a short revival watchdog in case an OEM task killer terminates the process.
+        if (sessionEngine != null && tunInterface != null) {
+            startForegroundNotification()
+            scheduleReviveAlarm(this, delayMs = 800L)
+        }
     }
 
     override fun onRevoke() {
@@ -166,11 +216,24 @@ class FirewallVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        val wasActive = sessionEngine != null
         val app = application as NetWallApp
         app.container.networkDetector.setSocketProtector(null)
         tearDownEngine()
+        _vpnStats.value = VpnStats(isRunning = false)
+        notifyStatusChanged()
+        if (wasActive) {
+            // Unexpected teardown while active (e.g. aggressive OEM kill): schedule watchdog check
+            scheduleReviveAlarm(this, delayMs = 1_000L)
+        }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun notifyStatusChanged() {
+        runCatching {
+            contentResolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
+        }
     }
 
     private fun startForegroundNotification() {
@@ -193,6 +256,8 @@ class FirewallVpnService : VpnService() {
             .setContentText("כל התעבורה עוברת דרך חומת הרשת המקומית")
             .setOngoing(true)
             .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, getString(R.string.vpn_notification_stop), stopPending)
             .build()
@@ -222,17 +287,24 @@ class FirewallVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
+        const val ACTION_REVIVE = "com.example.vpn.ACTION_REVIVE"
         const val EXTRA_EXPLICIT_START = "extra_explicit_start"
         private const val CHANNEL_ID = "netwall_vpn_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val REVIVE_REQUEST_CODE = 4401
+
+        @Volatile
+        private var isEngineRunningFlag: Boolean = false
 
         private val _vpnStats = MutableStateFlow(VpnStats())
         val vpnStats: StateFlow<VpnStats> = _vpnStats.asStateFlow()
 
-        fun startService(context: Context) {
+        fun isEngineActive(): Boolean = isEngineRunningFlag
+
+        fun startService(context: Context, action: String = ACTION_START) {
             val intent = Intent(context, FirewallVpnService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_EXPLICIT_START, true)
+                this.action = action
+                putExtra(EXTRA_EXPLICIT_START, action == ACTION_START)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -242,10 +314,62 @@ class FirewallVpnService : VpnService() {
         }
 
         fun stopService(context: Context) {
+            cancelReviveAlarm(context)
             val intent = Intent(context, FirewallVpnService::class.java).apply {
                 action = ACTION_STOP
             }
             context.startService(intent)
+        }
+
+        fun scheduleReviveAlarm(context: Context, delayMs: Long) {
+            runCatching {
+                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                val pending = revivePendingIntent(context)
+                alarmManager.set(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + delayMs,
+                    pending
+                )
+            }
+        }
+
+        fun cancelReviveAlarm(context: Context) {
+            runCatching {
+                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+                alarmManager.cancel(revivePendingIntent(context))
+            }
+        }
+
+        private fun revivePendingIntent(context: Context): PendingIntent {
+            val intent = Intent(context, VpnReviveReceiver::class.java).apply {
+                action = ACTION_REVIVE
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                REVIVE_REQUEST_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+    }
+}
+
+class VpnReviveReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (FirewallVpnService.isEngineActive()) return
+        val app = context.applicationContext as? NetWallApp ?: return
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                runCatching {
+                    val desired = app.container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
+                    if (desired && !FirewallVpnService.isEngineActive() && VpnService.prepare(context) == null) {
+                        FirewallVpnService.startService(context, FirewallVpnService.ACTION_REVIVE)
+                    }
+                }
+            } finally {
+                pending.finish()
+            }
         }
     }
 }

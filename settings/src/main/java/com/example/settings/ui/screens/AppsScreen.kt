@@ -64,12 +64,17 @@ import com.example.settings.model.DomainRuleEntity
 import com.example.settings.ui.AppWithRule
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.components.AppIconImage
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDirection
 import com.example.settings.ui.components.CompactActionSelector
 import com.example.settings.ui.components.DomainMatchModeToggle
 import com.example.settings.ui.components.StatusPill
+import com.example.settings.ui.components.SubpathMatchToggle
 import com.example.settings.ui.components.actionColor
+import com.example.settings.ui.components.fullRuleDisplay
 import com.example.settings.ui.components.hebrewDescription
 import com.example.settings.ui.components.hebrewLabel
+import com.example.settings.ui.components.inputContainsUrlPath
 
 private enum class AppFilterTab(val label: String) {
     ALL("הכל"),
@@ -94,8 +99,9 @@ fun AppsScreen(
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) -> Unit,
-    onAddAppDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String) -> Unit,
+    onAddAppDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String, Boolean) -> Unit,
     onSetDomainRuleMatchMode: (Long, DomainMatchMode) -> Unit,
+    onSetDomainRuleIncludeSubpaths: (Long, Boolean) -> Unit,
     onDeleteDomainRule: (Long) -> Unit,
     onToggleShowSystemApps: (Boolean) -> Unit,
     onApplyActionToAllSystemApps: (AppRuleAction) -> Unit,
@@ -302,10 +308,11 @@ fun AppsScreen(
             onUpdateRule = { def, wifi, cell, nf, et, mode ->
                 onUpdateAppRuleFields(selectedApp.app.packageName, def, wifi, cell, nf, et, mode)
             },
-            onAddDomain = { pattern, listType, scope, matchMode ->
-                onAddAppDomainRule(pattern, listType, scope, matchMode, selectedApp.app.packageName)
+            onAddDomain = { pattern, listType, scope, matchMode, includeSubpaths ->
+                onAddAppDomainRule(pattern, listType, scope, matchMode, selectedApp.app.packageName, includeSubpaths)
             },
             onSetDomainMatchMode = onSetDomainRuleMatchMode,
+            onSetDomainIncludeSubpaths = onSetDomainRuleIncludeSubpaths,
             onDeleteDomain = onDeleteDomainRule
         )
     }
@@ -424,8 +431,9 @@ private fun AppRuleDetailSheet(
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) -> Unit,
-    onAddDomain: (String, DomainListType, ConditionScope, DomainMatchMode) -> Unit,
+    onAddDomain: (String, DomainListType, ConditionScope, DomainMatchMode, Boolean) -> Unit,
     onSetDomainMatchMode: (Long, DomainMatchMode) -> Unit,
+    onSetDomainIncludeSubpaths: (Long, Boolean) -> Unit,
     onDeleteDomain: (Long) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -434,6 +442,8 @@ private fun AppRuleDetailSheet(
     var newListType by remember { mutableStateOf(DomainListType.BLACKLIST) }
     var newScope by remember { mutableStateOf(ConditionScope.ALWAYS) }
     var newMatchMode by remember { mutableStateOf(DomainMatchMode.FLEXIBLE) }
+    var newIncludeSubpaths by remember { mutableStateOf(true) }
+    val hasPathInput = remember(newDomainText) { inputContainsUrlPath(newDomainText) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -523,7 +533,8 @@ private fun AppRuleDetailSheet(
                 OutlinedTextField(
                     value = newDomainText,
                     onValueChange = { newDomainText = it },
-                    placeholder = { Text("למשל: ads.example.com") },
+                    placeholder = { Text("למשל: ads.example.com או s.h/gg/rr") },
+                    textStyle = TextStyle(textDirection = TextDirection.Ltr),
                     singleLine = true,
                     modifier = Modifier
                         .weight(1f)
@@ -532,7 +543,7 @@ private fun AppRuleDetailSheet(
                 IconButton(
                     onClick = {
                         if (newDomainText.isNotBlank()) {
-                            onAddDomain(newDomainText, newListType, newScope, newMatchMode)
+                            onAddDomain(newDomainText, newListType, newScope, newMatchMode, newIncludeSubpaths)
                             newDomainText = ""
                         }
                     },
@@ -577,6 +588,15 @@ private fun AppRuleDetailSheet(
                 )
             }
 
+            if (hasPathInput) {
+                SubpathMatchToggle(
+                    includeSubpaths = newIncludeSubpaths,
+                    onSelect = { newIncludeSubpaths = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTagPrefix = "per_app_new_subpath_mode"
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -593,6 +613,8 @@ private fun AppRuleDetailSheet(
             }
 
             appDomainRules.forEach { dr ->
+                val fullDisplay = dr.fullRuleDisplay()
+                val hasPath = !dr.pathPattern.isNullOrBlank()
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -607,7 +629,11 @@ private fun AppRuleDetailSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(dr.pattern, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = fullDisplay,
+                                style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                                fontWeight = FontWeight.Bold
+                            )
                             Text(
                                 "${if (dr.listType == DomainListType.WHITELIST) "מותר (לבנה)" else "חסום (שחורה)"} · ${dr.scope.hebrewLabel()}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -627,6 +653,14 @@ private fun AppRuleDetailSheet(
                         modifier = Modifier.fillMaxWidth(),
                         testTagPrefix = "per_app_rule_match_mode_${dr.id}"
                     )
+                    if (hasPath) {
+                        SubpathMatchToggle(
+                            includeSubpaths = dr.includeSubpaths,
+                            onSelect = { inc -> onSetDomainIncludeSubpaths(dr.id, inc) },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTagPrefix = "per_app_rule_subpath_mode_${dr.id}"
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))

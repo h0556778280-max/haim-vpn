@@ -35,7 +35,10 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
-class NetworkDetector(private val context: Context) {
+class NetworkDetector(
+    private val context: Context,
+    private val localCaManager: LocalCaManager? = null
+) {
 
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -131,6 +134,14 @@ class NetworkDetector(private val context: Context) {
         refreshPhysicalState(triggerProbe = true, forceProbe = true)
     }
 
+    fun refreshCaCertStatus(): Boolean {
+        val installed = localCaManager?.isCaInstalledInAndroidStore() == true
+        if (_networkContext.value.localCaInstalled != installed) {
+            _networkContext.value = _networkContext.value.copy(localCaInstalled = installed)
+        }
+        return installed
+    }
+
     private fun findBestPhysicalNetwork(): Network? {
         val candidates = connectivityManager.allNetworks.mapNotNull { net ->
             val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull()
@@ -182,6 +193,7 @@ class NetworkDetector(private val context: Context) {
         val manual = settings.manualProviderOverride
         val prev = _networkContext.value
         val (hasNetfreeCert, hasEtrogCert) = inspectInstalledCaCerts(settings)
+        val hasLocalCa = localCaManager?.isCaInstalledInAndroidStore() == true
 
         val updated = prev.copy(
             transport = transport,
@@ -193,6 +205,7 @@ class NetworkDetector(private val context: Context) {
             isManualProviderOverride = manual != null,
             netfreeCertInstalled = hasNetfreeCert,
             etrogCertInstalled = hasEtrogCert,
+            localCaInstalled = hasLocalCa,
             probeSummary = if (manual != null) {
                 "בחירה ידנית: ${providerLabel(manual)}"
             } else if (net == null) {

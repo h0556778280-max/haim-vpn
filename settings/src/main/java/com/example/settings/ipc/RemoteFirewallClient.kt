@@ -223,7 +223,8 @@ class RemoteFirewallClient(private val context: Context) {
                         lastProbeTimestampMs = c.getLongSafe("net_probe_ts"),
                         isManualProviderOverride = c.getIntSafe("net_manual_override") == 1,
                         netfreeCertInstalled = c.getIntSafe("net_nf_cert") == 1,
-                        etrogCertInstalled = c.getIntSafe("net_etrog_cert") == 1
+                        etrogCertInstalled = c.getIntSafe("net_etrog_cert") == 1,
+                        localCaInstalled = c.getIntSafe("net_local_ca_installed") == 1
                     )
                     val manualRaw = c.getStringSafe("set_manual_provider")
                     _settings.value = FirewallSettings(
@@ -314,6 +315,8 @@ class RemoteFirewallClient(private val context: Context) {
                     DomainRuleEntity(
                         id = c.getLong(idxId),
                         pattern = c.getString(idxPat),
+                        pathPattern = c.getStringSafe("path_pattern"),
+                        includeSubpaths = c.getIntSafe("include_subpaths", 1) == 1,
                         listType = parseEnum(c.getString(idxType), DomainListType.BLACKLIST),
                         scope = parseEnum(c.getString(idxScope), ConditionScope.ALWAYS),
                         matchMode = parseEnum(c.getStringSafe("match_mode"), DomainMatchMode.FLEXIBLE),
@@ -545,13 +548,15 @@ class RemoteFirewallClient(private val context: Context) {
         listType: DomainListType,
         scope: ConditionScope,
         matchMode: DomainMatchMode,
-        packageName: String?
+        packageName: String?,
+        includeSubpaths: Boolean = true
     ) {
         callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULE, Bundle().apply {
             putString(FirewallIpcContract.KEY_PATTERN, pattern)
             putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
             putString(FirewallIpcContract.KEY_SCOPE, scope.name)
             putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
+            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
             if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
         })
         fetchDomainRules()
@@ -563,13 +568,15 @@ class RemoteFirewallClient(private val context: Context) {
         listType: DomainListType,
         scope: ConditionScope,
         matchMode: DomainMatchMode,
-        packageName: String?
+        packageName: String?,
+        includeSubpaths: Boolean = true
     ) {
         callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULES_BULK, Bundle().apply {
             putString(FirewallIpcContract.KEY_RAW_LINES, rawLines)
             putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
             putString(FirewallIpcContract.KEY_SCOPE, scope.name)
             putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
+            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
             if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
         })
         fetchDomainRules()
@@ -592,11 +599,31 @@ class RemoteFirewallClient(private val context: Context) {
         fetchDomainRules()
     }
 
+    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
+        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_INCLUDE_SUBPATHS, Bundle().apply {
+            putLong(FirewallIpcContract.KEY_ID, id)
+            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
+        })
+        fetchDomainRules()
+    }
+
     suspend fun deleteDomainRule(id: Long) {
         callMethod(FirewallIpcContract.METHOD_DELETE_DOMAIN_RULE, Bundle().apply {
             putLong(FirewallIpcContract.KEY_ID, id)
         })
         fetchDomainRules()
+    }
+
+    suspend fun fetchCaCertDer(): Result<ByteArray> {
+        val bundle = callMethod(FirewallIpcContract.METHOD_GET_CA_CERT, emitSaveErrorOnFailure = true)
+            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
+        val bytes = bundle.getByteArray(FirewallIpcContract.KEY_CERT_BYTES)
+        fetchStatus()
+        return if (bytes != null && bytes.isNotEmpty()) {
+            Result.success(bytes)
+        } else {
+            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "יצירת תעודת האבטחה נכשלה"))
+        }
     }
 
     suspend fun clearLogs() {

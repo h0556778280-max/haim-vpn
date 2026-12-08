@@ -10,17 +10,21 @@ import com.example.data.model.LogGroupingMode
 import com.example.data.model.VpnStats
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
+import com.example.domain.RuleEvaluator
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.DatagramChannel
@@ -48,10 +52,14 @@ class TunSessionEngine(
     private val connectivityManager: ConnectivityManager,
     private val repository: FirewallRepository,
     private val networkDetector: NetworkDetector,
+    private val localCaManager: LocalCaManager,
     private val isAlwaysOn: Boolean
 ) {
     private val running = AtomicBoolean(false)
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val proxyLock = Any()
+    @Volatile
+    private var httpsPathProxy: HttpsPathInspectionProxy? = null
 
     private val allowedPackets = AtomicLong(0L)
     private val blockedPackets = AtomicLong(0L)
@@ -129,6 +137,7 @@ class TunSessionEngine(
 
     private enum class TcpState {
         CONNECTING,
+        MITM_CONNECTING,
         ESTABLISHED,
         CLIENT_FIN,
         SERVER_FIN,
@@ -143,7 +152,7 @@ class TunSessionEngine(
         val dstIpStr: String,
         var domain: String?,
         var deferredSniCheck: Boolean,
-        val channel: SocketChannel,
+        var channel: SocketChannel,
         var selectionKey: SelectionKey?,
         var state: TcpState,
         var clientNextSeq: Long,
@@ -155,6 +164,7 @@ class TunSessionEngine(
         var bytesSentFromServer: Long = 0L
         var lastAckedByClient: Long = serverSeq
         var sniBuffer: ByteArrayOutputStream? = null
+        var isMitmSession: Boolean = false
     }
 
     private class UdpSession(
@@ -190,13 +200,31 @@ class TunSessionEngine(
             start()
         }
 
-        // Observe network context changes to drop newly-blocked sessions immediately
+        // Observe network context & rule changes to drop/re-route newly-restricted sessions immediately
         engineScope.launch {
-            var first = true
-            networkDetector.networkContext.collect {
-                if (first) {
-                    first = false
-                } else if (running.get()) {
+            runCatching { ensureHttpsProxyStarted() }
+        }
+        engineScope.launch {
+            networkDetector.networkContext.drop(1).collect {
+                if (running.get()) {
+                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
+                    selectorRef.get()?.wakeup()
+                }
+            }
+        }
+        engineScope.launch {
+            repository.domainRulesFlow.drop(1).collect {
+                if (running.get()) {
+                    delay(120L)
+                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
+                    selectorRef.get()?.wakeup()
+                }
+            }
+        }
+        engineScope.launch {
+            repository.appRulesFlow.drop(1).collect {
+                if (running.get()) {
+                    delay(120L)
                     commandQueue.offer(EngineCommand.ReevaluateAllSessions)
                     selectorRef.get()?.wakeup()
                 }
@@ -212,10 +240,32 @@ class TunSessionEngine(
         }
     }
 
+    private fun ensureHttpsProxyStarted(): HttpsPathInspectionProxy {
+        httpsPathProxy?.let { if (it.proxyPort > 0) return it }
+        synchronized(proxyLock) {
+            httpsPathProxy?.let { if (it.proxyPort > 0) return it }
+            val proxy = HttpsPathInspectionProxy(
+                vpnService = vpnService,
+                repository = repository,
+                networkDetector = networkDetector,
+                caManager = localCaManager,
+                onDecisionLogged = { uid, pkg, label, dstIp, dstPort, domainOrUrl, allowed, reason, netCtx ->
+                    if (allowed) allowedPackets.incrementAndGet() else blockedPackets.incrementAndGet()
+                    recordLog(uid, pkg, label, dstIp, dstPort, "HTTPS", domainOrUrl, allowed, reason, netCtx)
+                }
+            )
+            proxy.start()
+            httpsPathProxy = proxy
+            return proxy
+        }
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         commandQueue.offer(EngineCommand.Stop)
         selectorRef.get()?.wakeup()
+        runCatching { httpsPathProxy?.stop() }
+        httpsPathProxy = null
         runCatching { tunFd.close() }
         writerThread?.interrupt()
         readerThread?.interrupt()
@@ -478,11 +528,25 @@ class TunSessionEngine(
                     }
                     val accumulated = inspectBuf.toByteArray()
 
-                    var extractedHost = when (pkt.dstPort) {
-                        443 -> PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
-                        80 -> PacketParser.extractHttpHost(accumulated, 0, accumulated.size)
-                        else -> PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
-                            ?: PacketParser.extractHttpHost(accumulated, 0, accumulated.size)
+                    var extractedHost: String? = null
+                    var extractedHttpPath: String? = null
+                    when (pkt.dstPort) {
+                        443 -> extractedHost = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                        80 -> {
+                            val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
+                            extractedHost = hp?.first
+                            extractedHttpPath = hp?.second
+                        }
+                        else -> {
+                            val tls = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                            if (tls != null) {
+                                extractedHost = tls
+                            } else {
+                                val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
+                                extractedHost = hp?.first
+                                extractedHttpPath = hp?.second
+                            }
+                        }
                     }
 
                     val needMoreBytes = extractedHost == null && isIncompleteTlsOrHttpHeader(accumulated)
@@ -507,22 +571,89 @@ class TunSessionEngine(
                         domain = existing.domain,
                         destinationPort = pkt.dstPort,
                         isTcpSynPhase = false,
-                        networkContext = netCtx
+                        networkContext = netCtx,
+                        path = extractedHttpPath
                     )
                     if (eval.verdict == FlowVerdict.BLOCK) {
                         blockedPackets.incrementAndGet()
+                        val logTarget = if (extractedHttpPath != null && existing.domain != null) {
+                            "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
+                        } else {
+                            existing.domain
+                        }
                         recordLog(
                             existing.uid, existing.packageName, existing.appLabel,
-                            existing.dstIpStr, pkt.dstPort, "TCP", existing.domain,
+                            existing.dstIpStr, pkt.dstPort, "TCP", logTarget,
                             false, eval.reason, netCtx
                         )
                         closeTcpSession(existing, tcpSessions, sendRst = true)
                         return
                     }
+
+                    if (eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH && existing.domain != null) {
+                        val sniHost = existing.domain!!
+                        var localPort = -1
+                        var proxyRef: HttpsPathInspectionProxy? = null
+                        val handedOff = runCatching {
+                            val proxy = ensureHttpsProxyStarted()
+                            proxyRef = proxy
+                            val loopChannel = SocketChannel.open().apply {
+                                configureBlocking(false)
+                                socket().tcpNoDelay = true
+                                bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                            }
+                            localPort = (loopChannel.localAddress as InetSocketAddress).port
+                            proxy.registerPendingTarget(
+                                clientLoopbackPort = localPort,
+                                target = HttpsPathInspectionProxy.MitmTarget(
+                                    uid = existing.uid,
+                                    packageName = existing.packageName,
+                                    appLabel = existing.appLabel,
+                                    dstAddress = pkt.dstAddress,
+                                    dstIpStr = existing.dstIpStr,
+                                    dstPort = pkt.dstPort,
+                                    sniHost = sniHost,
+                                    netCtx = netCtx
+                                )
+                            )
+                            loopChannel.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), proxy.proxyPort))
+
+                            existing.selectionKey?.cancel()
+                            runCatching { existing.channel.close() }
+                            existing.channel = loopChannel
+                            existing.isMitmSession = true
+                            existing.state = TcpState.MITM_CONNECTING
+                            existing.selectionKey = loopChannel.register(selector, SelectionKey.OP_CONNECT, existing)
+                            true
+                        }.getOrElse {
+                            if (localPort > 0) proxyRef?.removePendingTarget(localPort)
+                            false
+                        }
+
+                        if (!handedOff) {
+                            blockedPackets.incrementAndGet()
+                            recordLog(
+                                existing.uid, existing.packageName, existing.appLabel,
+                                existing.dstIpStr, pkt.dstPort, "HTTPS", sniHost,
+                                false, "שגיאה בהפעלת בדיקת נתיב מוצפנת ($sniHost)", netCtx
+                            )
+                            closeTcpSession(existing, tcpSessions, sendRst = true)
+                            return
+                        }
+
+                        sendTcpAck(existing)
+                        return
+                    }
+
                     allowedPackets.incrementAndGet()
+                    val allowLogTarget = if (extractedHttpPath != null && existing.domain != null) {
+                        "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
+                    } else {
+                        existing.domain
+                    }
                     recordLog(
                         existing.uid, existing.packageName, existing.appLabel,
-                        existing.dstIpStr, pkt.dstPort, "TCP", existing.domain,
+                        existing.dstIpStr, pkt.dstPort, "TCP", allowLogTarget,
                         true, eval.reason, netCtx
                     )
                 } else {
@@ -530,7 +661,9 @@ class TunSessionEngine(
                 }
 
                 val sk = existing.selectionKey
-                if (sk != null && sk.isValid && !existing.deferredSniCheck && existing.state != TcpState.CONNECTING) {
+                if (sk != null && sk.isValid && !existing.deferredSniCheck &&
+                    existing.state != TcpState.CONNECTING && existing.state != TcpState.MITM_CONNECTING
+                ) {
                     sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
                 }
 
@@ -566,23 +699,26 @@ class TunSessionEngine(
         try {
             if (sk.isConnectable) {
                 if (session.channel.finishConnect()) {
+                    val wasMitmConnecting = session.state == TcpState.MITM_CONNECTING
                     session.state = TcpState.ESTABLISHED
-                    // Send SYN+ACK to client
-                    val synAck = PacketParser.buildTcpPacket(
-                        ipVersion = session.key.ipVersion,
-                        srcIp = session.key.dstIp,
-                        dstIp = session.key.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seq = session.serverSeq,
-                        ack = session.clientNextSeq,
-                        flags = PacketParser.TCP_SYN or PacketParser.TCP_ACK,
-                        window = 65535,
-                        mssOption = if (session.key.ipVersion == 4) 1440 else 1420
-                    )
-                    session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-                    session.lastAckedByClient = session.serverSeq
-                    enqueueTunWrite(synAck)
+                    if (!wasMitmConnecting) {
+                        // Send SYN+ACK to client for newly connected direct upstream sessions
+                        val synAck = PacketParser.buildTcpPacket(
+                            ipVersion = session.key.ipVersion,
+                            srcIp = session.key.dstIp,
+                            dstIp = session.key.srcIp,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seq = session.serverSeq,
+                            ack = session.clientNextSeq,
+                            flags = PacketParser.TCP_SYN or PacketParser.TCP_ACK,
+                            window = 65535,
+                            mssOption = if (session.key.ipVersion == 4) 1440 else 1420
+                        )
+                        session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
+                        session.lastAckedByClient = session.serverSeq
+                        enqueueTunWrite(synAck)
+                    }
 
                     var ops = SelectionKey.OP_READ
                     if (!session.deferredSniCheck && session.outboundQueue.isNotEmpty()) {
@@ -923,7 +1059,9 @@ class TunSessionEngine(
                 isTcpSynPhase = false,
                 networkContext = netCtx
             )
-            if (eval.verdict == FlowVerdict.BLOCK) {
+            if (eval.verdict == FlowVerdict.BLOCK ||
+                (!session.isMitmSession && eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH)
+            ) {
                 tcpToClose.add(session)
             }
         }
@@ -952,7 +1090,7 @@ class TunSessionEngine(
     ) {
         val expiredTcp = tcpSessions.values.filter { session ->
             val timeout = when (session.state) {
-                TcpState.CONNECTING -> 20_000L
+                TcpState.CONNECTING, TcpState.MITM_CONNECTING -> 20_000L
                 TcpState.CLIENT_FIN, TcpState.SERVER_FIN -> 25_000L
                 else -> 120_000L
             }

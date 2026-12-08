@@ -67,6 +67,18 @@ class FirewallBackupCodecTest {
                 packageName = null,
                 enabled = true,
                 createdAt = 1700000002000L
+            ),
+            DomainRuleEntity(
+                id = 101L,
+                pattern = "s.h",
+                pathPattern = "/gg/rr",
+                includeSubpaths = false,
+                listType = DomainListType.BLACKLIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.EXACT,
+                packageName = null,
+                enabled = true,
+                createdAt = 1700000002500L
             )
         )
 
@@ -97,8 +109,10 @@ class FirewallBackupCodecTest {
         assertEquals(AppRuleAction.ALLOW, decoded.appRules[0].wifiAction)
         assertEquals(DomainFilterMode.WHITELIST_ONLY, decoded.appRules[0].domainFilterMode)
 
-        assertEquals(2, decoded.domainRules.size)
+        assertEquals(3, decoded.domainRules.size)
         assertEquals("h.s", decoded.domainRules[0].pattern)
+        assertNull(decoded.domainRules[0].pathPattern)
+        assertEquals(true, decoded.domainRules[0].includeSubpaths)
         assertEquals(DomainMatchMode.EXACT, decoded.domainRules[0].matchMode)
         assertEquals("com.android.chrome", decoded.domainRules[0].packageName)
         assertEquals(false, decoded.domainRules[0].enabled)
@@ -106,6 +120,9 @@ class FirewallBackupCodecTest {
         assertEquals(DomainMatchMode.FLEXIBLE, decoded.domainRules[1].matchMode)
         assertNull(decoded.domainRules[1].packageName)
         assertTrue(decoded.domainRules[1].enabled)
+        assertEquals("s.h", decoded.domainRules[2].pattern)
+        assertEquals("/gg/rr", decoded.domainRules[2].pathPattern)
+        assertEquals(false, decoded.domainRules[2].includeSubpaths)
     }
 
     @Test(expected = IllegalArgumentException::class)

@@ -287,4 +287,110 @@ class FirewallEngineTest {
         assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "exact.s", 443, false, wifi).verdict)
         assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "sub.exact.s", 443, false, wifi).verdict)
     }
+
+    @Test
+    fun `selective HTTPS path inspection triggers only on domains with path rules in blacklist mode`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        val appRules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.browser",
+                defaultAction = AppRuleAction.DOMAIN_FILTER,
+                domainFilterMode = DomainFilterMode.BLACKLIST_ONLY
+            )
+        )
+        val domainRules = listOf(
+            DomainRuleEntity(
+                id = 60,
+                pattern = "s.h",
+                pathPattern = "/gg/rr",
+                includeSubpaths = true,
+                listType = DomainListType.BLACKLIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.EXACT
+            ),
+            DomainRuleEntity(
+                id = 61,
+                pattern = "strict.h",
+                pathPattern = "/exact/only",
+                includeSubpaths = false,
+                listType = DomainListType.BLACKLIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.EXACT
+            )
+        )
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+        evaluator.updateSnapshot(FirewallSettings(), appRules, domainRules)
+
+        // Unrelated host NEVER triggers HTTPS inspection — allowed directly at SNI stage
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "other.com", 443, false, wifi).verdict)
+
+        // DNS query (port 53, path=null) for s.h must resolve cleanly so app can reach HTTPS stage
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "s.h", 53, false, wifi).verdict)
+
+        // Port 443 SNI for s.h (path=null) triggers selective HTTPS inspection
+        assertEquals(FlowVerdict.INSPECT_HTTPS_PATH, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi).verdict)
+
+        // Once decrypted path is known on s.h (includeSubpaths = true):
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/GG/RR").verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/gg/rr/child/item?x=1").verdict)
+        // Segment boundary: /gg/rr2 must NOT match /gg/rr
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/gg/rr2").verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/home").verdict)
+
+        // Strict exact path rule (includeSubpaths = false) on strict.h:
+        assertEquals(FlowVerdict.INSPECT_HTTPS_PATH, evaluator.evaluate("com.example.browser", "strict.h", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "strict.h", 443, false, wifi, path = "/exact/only/").verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "strict.h", 443, false, wifi, path = "/exact/only/under").verdict)
+    }
+
+    @Test
+    fun `whitelist mode with URL path rule selectively inspects matching host and enforces subpaths`() {
+        val evaluator = RuleEvaluator("com.aistudio.netwall.jstarx")
+        val appRules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.browser",
+                defaultAction = AppRuleAction.DOMAIN_FILTER,
+                domainFilterMode = DomainFilterMode.WHITELIST_ONLY
+            )
+        )
+        val domainRules = listOf(
+            DomainRuleEntity(
+                id = 70,
+                pattern = "s.h",
+                pathPattern = "/gg/rr",
+                includeSubpaths = false,
+                listType = DomainListType.WHITELIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.EXACT
+            ),
+            DomainRuleEntity(
+                id = 71,
+                pattern = "safe.org",
+                pathPattern = null,
+                listType = DomainListType.WHITELIST,
+                scope = ConditionScope.ALWAYS,
+                matchMode = DomainMatchMode.FLEXIBLE
+            )
+        )
+        val wifi = NetworkContext(transport = NetworkTransport.WIFI, provider = FilterProvider.STANDARD, isConnected = true)
+        evaluator.updateSnapshot(FirewallSettings(), appRules, domainRules)
+
+        // Host-only whitelist skips decryption completely
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "safe.org", 443, false, wifi).verdict)
+        // Unlisted host blocks at SNI without decryption
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "evil.com", 443, false, wifi).verdict)
+
+        // Path-whitelisted host triggers selective inspection at SNI on 443
+        assertEquals(FlowVerdict.INSPECT_HTTPS_PATH, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi).verdict)
+        assertEquals(FlowVerdict.ALLOW, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/GG/RR").verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/GG/RR/sub").verdict)
+        assertEquals(FlowVerdict.BLOCK, evaluator.evaluate("com.example.browser", "s.h", 443, false, wifi, path = "/other").verdict)
+    }
+
+    @Test
+    fun `packet parser extracts HTTP Host and request path`() {
+        val httpBytes = "GET /GG/RR/page?id=5 HTTP/1.1\r\nHost: S.H:80\r\nConnection: keep-alive\r\n\r\n".toByteArray()
+        val parsed = PacketParser.extractHttpHostAndPath(httpBytes, 0, httpBytes.size)
+        assertEquals("s.h" to "/GG/RR/page?id=5", parsed)
+    }
 }

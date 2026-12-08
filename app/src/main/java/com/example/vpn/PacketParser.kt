@@ -399,13 +399,32 @@ object PacketParser {
     }
 
     fun extractHttpHost(data: ByteArray, offset: Int, length: Int): String? {
+        return extractHttpHostAndPath(data, offset, length)?.first
+    }
+
+    fun extractHttpHostAndPath(data: ByteArray, offset: Int, length: Int): Pair<String, String?>? {
         if (length < 16) return null
-        val scanLen = minOf(length, 2048)
+        val scanLen = minOf(length, 4096)
         val text = String(data, offset, scanLen, Charsets.US_ASCII)
         val firstLineEnd = text.indexOf('\n')
         if (firstLineEnd <= 0) return null
-        val firstLine = text.substring(0, firstLineEnd)
+        val firstLine = text.substring(0, firstLineEnd).trim()
         if (!firstLine.contains("HTTP/")) return null
+
+        val parts = firstLine.split(' ')
+        var parsedPath: String? = null
+        if (parts.size >= 2) {
+            val target = parts[1].trim()
+            parsedPath = if (target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true)) {
+                val schemeEnd = target.indexOf("://") + 3
+                val slashIdx = target.indexOf('/', schemeEnd)
+                if (slashIdx >= 0) target.substring(slashIdx) else "/"
+            } else if (target.startsWith("/")) {
+                target
+            } else {
+                null
+            }
+        }
 
         val lines = text.split('\n')
         for (i in 1 until lines.size) {
@@ -414,7 +433,10 @@ object PacketParser {
             if (line.startsWith("Host:", ignoreCase = true)) {
                 val value = line.substring(5).trim()
                 val portIdx = value.indexOf(':')
-                return (if (portIdx > 0) value.substring(0, portIdx) else value).lowercase()
+                val host = (if (portIdx > 0) value.substring(0, portIdx) else value).lowercase()
+                if (host.isNotEmpty()) {
+                    return host to parsedPath
+                }
             }
         }
         return null
