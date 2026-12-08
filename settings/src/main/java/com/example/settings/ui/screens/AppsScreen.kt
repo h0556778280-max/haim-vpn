@@ -284,6 +284,8 @@ fun AppsScreen(
                             item = item,
                             icon = getAppIcon(item.app.packageName),
                             perAppDomainsCount = perAppCount,
+                            isSignatureProtected = state.settings.advancedSignatureProtection &&
+                                item.app.packageName in state.protectedSignaturePackages,
                             onQuickAction = { action ->
                                 onSetAppDefaultAction(item.app.packageName, action)
                             },
@@ -323,6 +325,7 @@ private fun AppRuleRowCard(
     item: AppWithRule,
     icon: Drawable?,
     perAppDomainsCount: Int,
+    isSignatureProtected: Boolean,
     onQuickAction: (AppRuleAction) -> Unit,
     onOpenDetail: () -> Unit
 ) {
@@ -386,6 +389,12 @@ private fun AppRuleRowCard(
                             StatusPill(
                                 text = "$perAppDomainsCount כתובות",
                                 color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                        if (isSignatureProtected) {
+                            StatusPill(
+                                text = "חתימה ✓",
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
                     }

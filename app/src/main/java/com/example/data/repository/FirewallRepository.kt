@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import com.example.data.backup.FirewallBackupCodec
 import com.example.data.db.AppRuleEntity
+import com.example.data.db.AppSignatureEntity
 import com.example.data.db.ConnectionLogEntity
 import com.example.data.db.DomainRuleEntity
 import com.example.data.db.FirewallDao
@@ -14,9 +15,12 @@ import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
+import com.example.data.model.FilterProvider
 import com.example.data.model.InstalledAppInfo
+import com.example.data.model.NetworkTransport
 import com.example.data.preferences.FirewallSettings
 import com.example.data.preferences.SettingsRepository
+import com.example.domain.AppSignatureVerifier
 import com.example.domain.RuleEvaluator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,8 +32,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+
+enum class SignatureCheckOutcome {
+    SKIPPED,
+    RECORDED,
+    MATCHED,
+    MISMATCH_RESET
+}
 
 class FirewallRepository(
     private val context: Context,
@@ -39,6 +53,7 @@ class FirewallRepository(
 ) {
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val packageManager: PackageManager = context.packageManager
+    private val signatureMutex = Mutex()
 
     private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
@@ -46,13 +61,28 @@ class FirewallRepository(
     private val uidLabelCache = ConcurrentHashMap<Int, String>()
     private val uidPackagesCache = ConcurrentHashMap<Int, List<String>>()
     private val iconCache = ConcurrentHashMap<String, Drawable>()
+    private val latestAppRulesMap = ConcurrentHashMap<String, AppRuleEntity>()
+    private val recordedSignaturesMap = ConcurrentHashMap<String, AppSignatureEntity>()
 
     val appRulesFlow: Flow<List<AppRuleEntity>> = dao.observeAllAppRules()
     val domainRulesFlow: Flow<List<DomainRuleEntity>> = dao.observeAllDomainRules()
+    val appSignaturesFlow: Flow<List<AppSignatureEntity>> = dao.observeAllAppSignatures()
     val recentLogsFlow: Flow<List<ConnectionLogEntity>> = dao.observeRecentLogs(250)
     val settingsFlow: Flow<FirewallSettings> = settingsRepository.settingsFlow
 
     init {
+        repoScope.launch {
+            dao.observeAllAppRules().collect { list ->
+                latestAppRulesMap.clear()
+                list.forEach { latestAppRulesMap[it.packageName] = it }
+            }
+        }
+        repoScope.launch {
+            dao.observeAllAppSignatures().collect { list ->
+                recordedSignaturesMap.clear()
+                list.forEach { recordedSignaturesMap[it.packageName] = it }
+            }
+        }
         repoScope.launch {
             combine(
                 settingsRepository.settingsFlow,
@@ -82,7 +112,6 @@ class FirewallRepository(
         val ownPkg = context.packageName
         val result = ArrayList<InstalledAppInfo>(packages.size + 4)
 
-        // Special OS / System UIDs so system-level traffic can always be controlled individually
         val specialSystemEntries = listOf(
             InstalledAppInfo("uid:1000", 1000, "מערכת אנדרואיד (UID 1000)", isSystemApp = true),
             InstalledAppInfo("uid:0", 0, "ליבה ו-Root (UID 0)", isSystemApp = true),
@@ -98,7 +127,6 @@ class FirewallRepository(
         for (pkgInfo in packages) {
             val appInfo = pkgInfo.applicationInfo ?: continue
             if (pkgInfo.packageName == ownPkg) continue
-            // Skip packages sharing UID 1000 since Android identifies them collectively as uid:1000 at socket level
             if (appInfo.uid == 1000) continue
             if (!seenPackages.add(pkgInfo.packageName)) continue
 
@@ -120,6 +148,9 @@ class FirewallRepository(
 
         result.sortWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
         _installedApps.value = result
+
+        // Verify or record configured app signatures whenever app inventory refreshes
+        reconcileAllConfiguredAppSignatures(recordMissing = true)
     }
 
     fun getAppIcon(packageName: String): Drawable? {
@@ -141,6 +172,18 @@ class FirewallRepository(
         uidPackagesCache[uid]?.firstOrNull()?.let { return it }
         val pkgs = runCatching { packageManager.getPackagesForUid(uid)?.toList() }.getOrNull().orEmpty()
         if (pkgs.isNotEmpty()) {
+            // Fast synchronous zero-race guard if a reinstalled app sends a packet before broadcast finishes
+            if (ruleEvaluator.getCurrentSettings().advancedSignatureProtection) {
+                for (candidate in pkgs) {
+                    val recorded = recordedSignaturesMap[candidate] ?: continue
+                    val current = AppSignatureVerifier.readPackageSignatureInfo(packageManager, candidate)
+                    if (current != null && !AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, current)) {
+                        runBlocking {
+                            reconcilePackageSignature(candidate, recordMissing = false)
+                        }
+                    }
+                }
+            }
             val pkg = pkgs.first()
             uidPackagesCache[uid] = pkgs
             ensureRuntimePackageKnown(pkg, uid)
@@ -184,11 +227,188 @@ class FirewallRepository(
         return label
     }
 
+    suspend fun setAdvancedSignatureProtection(enabled: Boolean) = withContext(Dispatchers.IO) {
+        settingsRepository.setAdvancedSignatureProtection(enabled)
+        if (enabled) {
+            reconcileAllConfiguredAppSignatures(recordMissing = true)
+        }
+    }
+
+    suspend fun onPackageUninstalled(packageName: String) = withContext(Dispatchers.IO) {
+        // Keep AppRuleEntity, per-app DomainRuleEntity, and AppSignatureEntity untouched!
+        // When reinstalled later, same signature keeps rules and different signature resets them.
+        clearRuntimeCachesForPackage(packageName)
+        refreshInstalledApps()
+    }
+
+    suspend fun onPackageInstalledOrReplaced(packageName: String) = withContext(Dispatchers.IO) {
+        clearRuntimeCachesForPackage(packageName)
+        reconcilePackageSignature(packageName, recordMissing = true)
+        refreshInstalledApps()
+    }
+
+    suspend fun reconcileAllConfiguredAppSignatures(recordMissing: Boolean = true) = withContext(Dispatchers.IO) {
+        signatureMutex.withLock {
+            val settings = settingsRepository.settingsFlow.first()
+            if (!settings.advancedSignatureProtection) return@withLock
+
+            val appRules = dao.getAllAppRulesSync()
+            val domainRules = dao.getAllDomainRulesSync()
+            val configuredPackages = HashSet<String>()
+            for (r in appRules) configuredPackages.add(r.packageName)
+            for (d in domainRules) {
+                val p = d.packageName
+                if (!p.isNullOrBlank()) configuredPackages.add(p)
+            }
+
+            // Clean up orphan signatures for packages that no longer have any rules
+            val allSigs = dao.getAllAppSignaturesSync()
+            for (sig in allSigs) {
+                if (sig.packageName !in configuredPackages) {
+                    dao.deleteAppSignature(sig.packageName)
+                    recordedSignaturesMap.remove(sig.packageName)
+                }
+            }
+
+            for (pkg in configuredPackages) {
+                reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings)
+            }
+        }
+    }
+
+    suspend fun reconcilePackageSignature(
+        packageName: String,
+        recordMissing: Boolean = true
+    ): SignatureCheckOutcome = withContext(Dispatchers.IO) {
+        signatureMutex.withLock {
+            val settings = settingsRepository.settingsFlow.first()
+            if (!settings.advancedSignatureProtection) return@withLock SignatureCheckOutcome.SKIPPED
+            val appRules = dao.getAllAppRulesSync()
+            val domainRules = dao.getAllDomainRulesSync()
+            reconcilePackageSignatureLocked(packageName, recordMissing, appRules, domainRules, settings)
+        }
+    }
+
+    private suspend fun reconcilePackageSignatureLocked(
+        packageName: String,
+        recordMissing: Boolean,
+        allAppRules: List<AppRuleEntity>,
+        allDomainRules: List<DomainRuleEntity>,
+        settings: FirewallSettings
+    ): SignatureCheckOutcome {
+        if (packageName == context.packageName || packageName.startsWith("uid:")) {
+            return SignatureCheckOutcome.SKIPPED
+        }
+        val hasRules = allAppRules.any { it.packageName == packageName } ||
+            allDomainRules.any { it.packageName == packageName }
+        if (!hasRules) {
+            dao.deleteAppSignature(packageName)
+            recordedSignaturesMap.remove(packageName)
+            return SignatureCheckOutcome.SKIPPED
+        }
+
+        val currentSig = AppSignatureVerifier.readPackageSignatureInfo(packageManager, packageName)
+            ?: return SignatureCheckOutcome.SKIPPED // Not installed right now -> preserve stored rules + signature!
+
+        val recorded = dao.getAppSignatureSync(packageName)
+        if (recorded == null) {
+            if (recordMissing) {
+                val entity = AppSignatureEntity(packageName, currentSig.primarySha256)
+                dao.upsertAppSignature(entity)
+                recordedSignaturesMap[packageName] = entity
+                return SignatureCheckOutcome.RECORDED
+            }
+            return SignatureCheckOutcome.SKIPPED
+        }
+
+        if (AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, currentSig)) {
+            if (recorded.signatureSha256 != currentSig.primarySha256) {
+                val updated = AppSignatureEntity(packageName, currentSig.primarySha256)
+                dao.upsertAppSignature(updated)
+                recordedSignaturesMap[packageName] = updated
+            }
+            return SignatureCheckOutcome.MATCHED
+        }
+
+        // Signature mismatch detected! Reset all rules for this app back to default (blocked).
+        dao.resetPackageRulesToDefault(packageName)
+        latestAppRulesMap.remove(packageName)
+        recordedSignaturesMap.remove(packageName)
+        clearRuntimeCachesForPackage(packageName)
+
+        // Immediately update RuleEvaluator snapshot without waiting for Flow debounce
+        val freshAppRules = dao.getAllAppRulesSync()
+        val freshDomainRules = dao.getAllDomainRulesSync()
+        val systemPkgs = _installedApps.value.asSequence()
+            .filter { it.isSystemApp }
+            .map { it.packageName }
+            .toSet()
+        ruleEvaluator.updateSnapshot(settings, freshAppRules, freshDomainRules, systemPkgs)
+
+        // Write audit event into connection_logs so the user has clear visibility
+        val uid = runCatching { packageManager.getApplicationInfo(packageName, 0).uid }.getOrDefault(-1)
+        val appLabel = runCatching {
+            val info = packageManager.getApplicationInfo(packageName, 0)
+            info.loadLabel(packageManager).toString()
+        }.getOrDefault(packageName)
+        dao.insertLogs(
+            listOf(
+                ConnectionLogEntity(
+                    uid = uid,
+                    packageName = packageName,
+                    appLabel = appLabel,
+                    destinationIp = "אימות חתימה",
+                    destinationPort = 0,
+                    protocol = "SEC",
+                    domain = null,
+                    allowed = false,
+                    reason = "חתימת האפליקציה השתנתה — ההגדרות אופסו לברירת מחדל (הכל חסום)",
+                    transport = NetworkTransport.UNKNOWN,
+                    provider = FilterProvider.UNKNOWN
+                )
+            )
+        )
+        return SignatureCheckOutcome.MISMATCH_RESET
+    }
+
+    private suspend fun recordSignatureForConfiguredAppIfEnabled(packageName: String) {
+        if (packageName == context.packageName || packageName.startsWith("uid:")) return
+        val enabled = settingsRepository.settingsFlow.first().advancedSignatureProtection
+        if (!enabled) return
+        val info = AppSignatureVerifier.readPackageSignatureInfo(packageManager, packageName) ?: return
+        signatureMutex.withLock {
+            val entity = AppSignatureEntity(packageName, info.primarySha256)
+            dao.upsertAppSignature(entity)
+            recordedSignaturesMap[packageName] = entity
+        }
+    }
+
+    private suspend fun cleanupSignatureIfNoRulesLeft(packageName: String) {
+        if (packageName.startsWith("uid:")) return
+        val hasAppRule = dao.getAllAppRulesSync().any { it.packageName == packageName }
+        val hasDomainRule = dao.getAllDomainRulesSync().any { it.packageName == packageName }
+        if (!hasAppRule && !hasDomainRule) {
+            dao.deleteAppSignature(packageName)
+            recordedSignaturesMap.remove(packageName)
+        }
+    }
+
+    private fun clearRuntimeCachesForPackage(packageName: String) {
+        iconCache.remove(packageName)
+        val uidsToClear = ArrayList<Int>()
+        for ((uid, pkgs) in uidPackagesCache) {
+            if (packageName in pkgs) {
+                uidsToClear.add(uid)
+            }
+        }
+        for (uid in uidsToClear) {
+            uidPackagesCache.remove(uid)
+            uidLabelCache.remove(uid)
+        }
+    }
+
     suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
-        val current = dao.observeAppRule(packageName)
-        // Use atomic update via read-modify-write on IO
         withContext(Dispatchers.IO) {
-            val existing = _installedApps.value.firstOrNull { it.packageName == packageName }
             val currentRule = getOrCreateRule(packageName)
             dao.upsertAppRule(
                 currentRule.copy(
@@ -196,11 +416,15 @@ class FirewallRepository(
                     updatedAt = System.currentTimeMillis()
                 )
             )
+            recordSignatureForConfiguredAppIfEnabled(packageName)
         }
     }
 
     suspend fun upsertAppRule(rule: AppRuleEntity) {
-        dao.upsertAppRule(rule.copy(updatedAt = System.currentTimeMillis()))
+        withContext(Dispatchers.IO) {
+            dao.upsertAppRule(rule.copy(updatedAt = System.currentTimeMillis()))
+            recordSignatureForConfiguredAppIfEnabled(rule.packageName)
+        }
     }
 
     suspend fun updateAppRuleFields(
@@ -225,17 +449,7 @@ class FirewallRepository(
                     updatedAt = System.currentTimeMillis()
                 )
             )
-        }
-    }
-
-    private val latestAppRulesMap = ConcurrentHashMap<String, AppRuleEntity>()
-
-    init {
-        repoScope.launch {
-            dao.observeAllAppRules().collect { list ->
-                latestAppRulesMap.clear()
-                list.forEach { latestAppRulesMap[it.packageName] = it }
-            }
+            recordSignatureForConfiguredAppIfEnabled(packageName)
         }
     }
 
@@ -251,6 +465,7 @@ class FirewallRepository(
                     updatedAt = System.currentTimeMillis()
                 )
             )
+            recordSignatureForConfiguredAppIfEnabled(app.packageName)
         }
     }
 
@@ -260,6 +475,7 @@ class FirewallRepository(
         val systemApps = _installedApps.value.filter { it.isSystemApp }
         for (app in systemApps) {
             dao.deleteAppRule(app.packageName)
+            cleanupSignatureIfNoRulesLeft(app.packageName)
         }
     }
 
@@ -299,6 +515,7 @@ class FirewallRepository(
         )
         if (targetPkg != null) {
             ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
+            recordSignatureForConfiguredAppIfEnabled(targetPkg)
         }
         return true
     }
@@ -331,6 +548,7 @@ class FirewallRepository(
             dao.insertDomainRules(rules)
             if (targetPkg != null) {
                 ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
+                recordSignatureForConfiguredAppIfEnabled(targetPkg)
             }
         }
         return rules.size
@@ -378,12 +596,18 @@ class FirewallRepository(
     }
 
     suspend fun deleteDomainRule(id: Long) {
+        val affectedPkg = dao.getAllDomainRulesSync().firstOrNull { it.id == id }?.packageName
         dao.deleteDomainRule(id)
+        if (!affectedPkg.isNullOrBlank()) {
+            cleanupSignatureIfNoRulesLeft(affectedPkg)
+        }
     }
 
     fun getAllAppRulesSync(): List<AppRuleEntity> = dao.getAllAppRulesSync()
 
     fun getAllDomainRulesSync(): List<DomainRuleEntity> = dao.getAllDomainRulesSync()
+
+    fun getAllAppSignaturesSync(): List<AppSignatureEntity> = dao.getAllAppSignaturesSync()
 
     fun getRecentLogsSync(limit: Int = 250): List<ConnectionLogEntity> = dao.getRecentLogsSync(limit)
 
@@ -406,13 +630,17 @@ class FirewallRepository(
         val currentSettings = settingsRepository.settingsFlow.first()
         val appRules = dao.getAllAppRulesSync()
         val domainRules = dao.getAllDomainRulesSync()
-        FirewallBackupCodec.encode(currentSettings, appRules, domainRules)
+        val signatures = dao.getAllAppSignaturesSync()
+        FirewallBackupCodec.encode(currentSettings, appRules, domainRules, signatures)
     }
 
     suspend fun importBackupJson(jsonString: String): ImportBackupResult = withContext(Dispatchers.IO) {
         val payload = FirewallBackupCodec.decode(jsonString)
         settingsRepository.applyImportedSettings(payload.settings)
-        dao.replaceAllRules(payload.appRules, payload.domainRules)
+        dao.replaceAllRules(payload.appRules, payload.domainRules, payload.appSignatures)
+        if (payload.settings.advancedSignatureProtection) {
+            reconcileAllConfiguredAppSignatures(recordMissing = true)
+        }
         ImportBackupResult(
             appRulesCount = payload.appRules.size,
             domainRulesCount = payload.domainRules.size

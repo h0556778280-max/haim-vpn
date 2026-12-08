@@ -30,7 +30,8 @@ data class FirewallSettings(
     val netfreeProbeUrl: String = "https://api.internal.netfree.link/user/0",
     val etrogProbeHost: String = "welcome.etrog.net.il",
     val etrogKeywords: String = "etrog,rimon,netspark",
-    val manualProviderOverride: FilterProvider? = null
+    val manualProviderOverride: FilterProvider? = null,
+    val advancedSignatureProtection: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -49,6 +50,7 @@ class SettingsRepository(private val context: Context) {
         val ETROG_PROBE_HOST = stringPreferencesKey("etrog_probe_host")
         val ETROG_KEYWORDS = stringPreferencesKey("etrog_keywords")
         val MANUAL_PROVIDER = stringPreferencesKey("manual_provider")
+        val ADVANCED_SIGNATURE_PROTECTION = booleanPreferencesKey("advanced_signature_protection")
     }
 
     val settingsFlow: Flow<FirewallSettings> = context.dataStore.data.map { prefs ->
@@ -79,7 +81,8 @@ class SettingsRepository(private val context: Context) {
             etrogKeywords = prefs[Keys.ETROG_KEYWORDS] ?: "etrog,rimon,netspark",
             manualProviderOverride = prefs[Keys.MANUAL_PROVIDER]
                 ?.takeIf { it.isNotBlank() }
-                ?.let { runCatching { FilterProvider.valueOf(it) }.getOrNull() }
+                ?.let { runCatching { FilterProvider.valueOf(it) }.getOrNull() },
+            advancedSignatureProtection = prefs[Keys.ADVANCED_SIGNATURE_PROTECTION] ?: false
         )
     }
 
@@ -127,6 +130,10 @@ class SettingsRepository(private val context: Context) {
             if (provider == null) it.remove(Keys.MANUAL_PROVIDER)
             else it[Keys.MANUAL_PROVIDER] = provider.name
         }
+    }
+
+    suspend fun setAdvancedSignatureProtection(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ADVANCED_SIGNATURE_PROTECTION] = enabled }
     }
 
     suspend fun updateProbeConfig(
@@ -178,6 +185,7 @@ class SettingsRepository(private val context: Context) {
             } else {
                 prefs[Keys.MANUAL_PROVIDER] = settings.manualProviderOverride.name
             }
+            prefs[Keys.ADVANCED_SIGNATURE_PROTECTION] = settings.advancedSignatureProtection
         }
     }
 }

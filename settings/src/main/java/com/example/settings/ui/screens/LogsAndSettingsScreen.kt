@@ -118,6 +118,7 @@ fun LogsAndSettingsScreen(
     onSetLogGroupingMode: (LogGroupingMode) -> Unit,
     onSetLoggingEnabled: (Boolean) -> Unit,
     onSetAutoProbe: (Boolean) -> Unit,
+    onSetAdvancedSignatureProtection: (Boolean) -> Unit,
     onUpdateProbeConfig: (String, String, String) -> Unit,
     onExportBackup: (Uri) -> Unit,
     onImportBackupUri: (Uri) -> Unit,
@@ -379,6 +380,7 @@ fun LogsAndSettingsScreen(
                     backupFeedback = backupFeedback,
                     onSetLoggingEnabled = onSetLoggingEnabled,
                     onSetAutoProbe = onSetAutoProbe,
+                    onSetAdvancedSignatureProtection = onSetAdvancedSignatureProtection,
                     onUpdateProbeConfig = onUpdateProbeConfig,
                     onRequestExport = {
                         val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
@@ -654,6 +656,7 @@ private fun SettingsContent(
     backupFeedback: BackupFeedback?,
     onSetLoggingEnabled: (Boolean) -> Unit,
     onSetAutoProbe: (Boolean) -> Unit,
+    onSetAdvancedSignatureProtection: (Boolean) -> Unit,
     onUpdateProbeConfig: (String, String, String) -> Unit,
     onRequestExport: () -> Unit,
     onRequestImport: () -> Unit,
@@ -849,6 +852,39 @@ private fun SettingsContent(
                     Text("בדיקת נטפרי/אתרוג אוטומטית במעבר רשת", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                     Switch(checked = state.settings.autoProbeOnNetworkChange, onCheckedChange = onSetAutoProbe)
                 }
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("הגנה מתקדמת — אימות חתימת אפליקציות", style = MaterialTheme.typography.titleMedium)
+                        if (state.settings.advancedSignatureProtection) {
+                            StatusPill(
+                                text = "פעיל • ${state.protectedSignaturePackages.size} אפליקציות שמורות",
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = state.settings.advancedSignatureProtection,
+                        onCheckedChange = onSetAdvancedSignatureProtection,
+                        modifier = Modifier.testTag("advanced_signature_protection_switch")
+                    )
+                }
+                Text(
+                    text = "רושם את החתימה הקריפטוגרפית (SHA-256) של כל אפליקציה עם הגדרות. בהתקנה מחדש עם אותה חתימה ההגדרות נשמרות; אם החתימה שונה — ההגדרות של האפליקציה מתאפסות לברירת מחדל (הכל חסום).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 

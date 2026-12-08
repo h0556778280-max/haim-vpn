@@ -57,15 +57,52 @@ interface FirewallDao {
     @Query("DELETE FROM domain_rules WHERE pattern = :pattern AND listType = :listType AND ((packageName IS NULL AND :packageName IS NULL) OR packageName = :packageName)")
     suspend fun deleteDomainRuleByPattern(pattern: String, listType: com.example.data.model.DomainListType, packageName: String?)
 
+    @Query("DELETE FROM domain_rules WHERE packageName = :packageName")
+    suspend fun deleteDomainRulesForPackage(packageName: String)
+
     @Query("DELETE FROM domain_rules")
     suspend fun clearDomainRules()
 
+    @Query("SELECT * FROM app_signatures ORDER BY packageName ASC")
+    fun observeAllAppSignatures(): Flow<List<AppSignatureEntity>>
+
+    @Query("SELECT * FROM app_signatures ORDER BY packageName ASC")
+    fun getAllAppSignaturesSync(): List<AppSignatureEntity>
+
+    @Query("SELECT * FROM app_signatures WHERE packageName = :packageName LIMIT 1")
+    suspend fun getAppSignatureSync(packageName: String): AppSignatureEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAppSignature(signature: AppSignatureEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAppSignatures(signatures: List<AppSignatureEntity>)
+
+    @Query("DELETE FROM app_signatures WHERE packageName = :packageName")
+    suspend fun deleteAppSignature(packageName: String)
+
+    @Query("DELETE FROM app_signatures")
+    suspend fun clearAppSignatures()
+
     @Transaction
-    suspend fun replaceAllRules(appRules: List<AppRuleEntity>, domainRules: List<DomainRuleEntity>) {
+    suspend fun resetPackageRulesToDefault(packageName: String) {
+        deleteAppRule(packageName)
+        deleteDomainRulesForPackage(packageName)
+        deleteAppSignature(packageName)
+    }
+
+    @Transaction
+    suspend fun replaceAllRules(
+        appRules: List<AppRuleEntity>,
+        domainRules: List<DomainRuleEntity>,
+        appSignatures: List<AppSignatureEntity> = emptyList()
+    ) {
         clearAppRules()
         clearDomainRules()
+        clearAppSignatures()
         if (appRules.isNotEmpty()) insertAppRules(appRules)
         if (domainRules.isNotEmpty()) insertDomainRules(domainRules)
+        if (appSignatures.isNotEmpty()) insertAppSignatures(appSignatures)
     }
 
     @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")

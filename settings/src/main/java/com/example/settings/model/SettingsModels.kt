@@ -105,7 +105,8 @@ data class FirewallSettings(
     val netfreeProbeUrl: String = "https://api.internal.netfree.link/user/0",
     val etrogProbeHost: String = "welcome.etrog.net.il",
     val etrogKeywords: String = "etrog,rimon,netspark",
-    val manualProviderOverride: FilterProvider? = null
+    val manualProviderOverride: FilterProvider? = null,
+    val advancedSignatureProtection: Boolean = false
 )
 
 data class AppRuleEntity(
@@ -117,6 +118,12 @@ data class AppRuleEntity(
     val etrogAction: AppRuleAction = AppRuleAction.INHERIT,
     val domainFilterMode: DomainFilterMode = DomainFilterMode.USE_GLOBAL,
     val updatedAt: Long = 0L
+)
+
+data class AppSignatureInfo(
+    val packageName: String,
+    val signatureSha256: String,
+    val recordedAt: Long = 0L
 )
 
 data class DomainRuleEntity(

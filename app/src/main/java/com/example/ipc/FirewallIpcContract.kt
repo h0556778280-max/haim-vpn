@@ -14,6 +14,7 @@ object FirewallIpcContract {
     val URI_APP_RULES: Uri = Uri.withAppendedPath(BASE_URI, "app_rules")
     val URI_DOMAIN_RULES: Uri = Uri.withAppendedPath(BASE_URI, "domain_rules")
     val URI_LOGS: Uri = Uri.withAppendedPath(BASE_URI, "logs")
+    val URI_SIGNATURES: Uri = Uri.withAppendedPath(BASE_URI, "signatures")
 
     // Call methods
     const val METHOD_TRIGGER_PROBE = "trigger_probe"
@@ -42,6 +43,7 @@ object FirewallIpcContract {
     const val METHOD_EXPORT_BACKUP = "export_backup"
     const val METHOD_IMPORT_BACKUP = "import_backup"
     const val METHOD_GET_CA_CERT = "get_ca_cert"
+    const val METHOD_SET_ADVANCED_SIGNATURE_PROTECTION = "set_advanced_signature_protection"
 
     // Bundle extra keys
     const val KEY_OK = "ok"

@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.AppRuleEntity
+import com.example.settings.model.AppSignatureInfo
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.ConnectionState
@@ -75,6 +76,9 @@ class RemoteFirewallClient(private val context: Context) {
     private val _logs = MutableStateFlow<List<ConnectionLogEntity>>(emptyList())
     val logs: StateFlow<List<ConnectionLogEntity>> = _logs.asStateFlow()
 
+    private val _appSignatures = MutableStateFlow<List<AppSignatureInfo>>(emptyList())
+    val appSignatures: StateFlow<List<AppSignatureInfo>> = _appSignatures.asStateFlow()
+
     private val _saveErrorEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val saveErrorEvents: SharedFlow<String> = _saveErrorEvents.asSharedFlow()
 
@@ -100,6 +104,7 @@ class RemoteFirewallClient(private val context: Context) {
                     FirewallIpcContract.URI_APP_RULES -> fetchAppRules()
                     FirewallIpcContract.URI_DOMAIN_RULES -> fetchDomainRules()
                     FirewallIpcContract.URI_LOGS -> fetchLogs()
+                    FirewallIpcContract.URI_SIGNATURES -> fetchSignatures()
                     else -> refreshAll()
                 }
             }
@@ -135,6 +140,7 @@ class RemoteFirewallClient(private val context: Context) {
         fetchAppRules()
         fetchDomainRules()
         fetchLogs()
+        fetchSignatures()
     }
 
     private fun handleIpcException(t: Throwable): String {
@@ -240,7 +246,8 @@ class RemoteFirewallClient(private val context: Context) {
                         netfreeProbeUrl = c.getStringSafe("set_nf_url").orEmpty(),
                         etrogProbeHost = c.getStringSafe("set_etrog_host").orEmpty(),
                         etrogKeywords = c.getStringSafe("set_etrog_keywords").orEmpty(),
-                        manualProviderOverride = manualRaw?.takeIf { it.isNotBlank() }?.let { parseEnum(it, FilterProvider.UNKNOWN) }
+                        manualProviderOverride = manualRaw?.takeIf { it.isNotBlank() }?.let { parseEnum(it, FilterProvider.UNKNOWN) },
+                        advancedSignatureProtection = c.getIntSafe("set_advanced_sig_protection") == 1
                     )
                 }
             }
@@ -369,6 +376,25 @@ class RemoteFirewallClient(private val context: Context) {
         }
     }
 
+    private fun fetchSignatures() {
+        runQuery(FirewallIpcContract.URI_SIGNATURES) { c ->
+            val list = ArrayList<AppSignatureInfo>(c.count)
+            val idxPkg = c.getColumnIndexOrThrow("package_name")
+            val idxSha = c.getColumnIndexOrThrow("signature_sha256")
+            val idxRec = c.getColumnIndexOrThrow("recorded_at")
+            while (c.moveToNext()) {
+                list.add(
+                    AppSignatureInfo(
+                        packageName = c.getString(idxPkg),
+                        signatureSha256 = c.getString(idxSha),
+                        recordedAt = c.getLong(idxRec)
+                    )
+                )
+            }
+            _appSignatures.value = list
+        }
+    }
+
     private inline fun runQuery(uri: Uri, crossinline block: (Cursor) -> Unit) {
         withUnstableClient { client ->
             client.query(uri, null, null, null, null)?.use(block)
@@ -487,6 +513,16 @@ class RemoteFirewallClient(private val context: Context) {
             if (provider != null) putString(FirewallIpcContract.KEY_PROVIDER, provider.name)
         })
         fetchStatus()
+    }
+
+    suspend fun setAdvancedSignatureProtection(enabled: Boolean) {
+        callMethod(FirewallIpcContract.METHOD_SET_ADVANCED_SIGNATURE_PROTECTION, Bundle().apply {
+            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
+        })
+        fetchStatus()
+        fetchSignatures()
+        fetchAppRules()
+        fetchDomainRules()
     }
 
     suspend fun updateProbeConfig(netfreeUrl: String, etrogHost: String, etrogKeywords: String) {

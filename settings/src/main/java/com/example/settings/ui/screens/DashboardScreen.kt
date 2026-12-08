@@ -43,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -80,6 +81,7 @@ fun DashboardScreen(
     onSetDefaultSystemAppAction: (AppRuleAction) -> Unit,
     onSetGlobalDomainMode: (DomainFilterMode) -> Unit,
     onSetManualProvider: (FilterProvider?) -> Unit,
+    onSetAdvancedSignatureProtection: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val vpnActive = state.vpnStats.isRunning
@@ -560,6 +562,63 @@ fun DashboardScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+            }
+
+            // 4. Advanced Signature Protection Card
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = if (state.settings.advancedSignatureProtection) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            Column {
+                                Text(
+                                    text = "הגנה מתקדמת (חתימת אפליקציות)",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                if (state.settings.advancedSignatureProtection) {
+                                    Text(
+                                        text = "${state.protectedSignaturePackages.size} אפליקציות מוגנות בחתימה",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                        Switch(
+                            checked = state.settings.advancedSignatureProtection,
+                            onCheckedChange = onSetAdvancedSignatureProtection,
+                            modifier = Modifier.testTag("dashboard_advanced_protection_switch")
+                        )
+                    }
+                    Text(
+                        text = "שומר את החתימה הדיגיטלית של כל אפליקציה עם הגדרות. בהסרה והתקנה מחדש עם אותה חתימה ההגדרות נשמרות; אם החתימה שונה — ההגדרות מתאפסות לברירת מחדל (הכל חסום).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
             Spacer(Modifier.height(4.dp))

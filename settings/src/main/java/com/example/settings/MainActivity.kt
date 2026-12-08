@@ -250,7 +250,8 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onSetDefaultNewAppAction = viewModel::setDefaultNewAppAction,
                             onSetDefaultSystemAppAction = viewModel::setDefaultSystemAppAction,
                             onSetGlobalDomainMode = viewModel::setGlobalDomainMode,
-                            onSetManualProvider = viewModel::setManualProviderOverride
+                            onSetManualProvider = viewModel::setManualProviderOverride,
+                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection
                         )
                     }
                     composable(ROUTE_APPS) {
@@ -293,6 +294,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onSetLogGroupingMode = viewModel::setLogGroupingMode,
                             onSetLoggingEnabled = viewModel::setLoggingEnabled,
                             onSetAutoProbe = viewModel::setAutoProbe,
+                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection,
                             onUpdateProbeConfig = viewModel::updateProbeConfig,
                             onExportBackup = viewModel::exportBackupToUri,
                             onImportBackupUri = viewModel::prepareImportFromUri,

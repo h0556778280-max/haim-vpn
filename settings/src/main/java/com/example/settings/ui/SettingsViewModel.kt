@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.settings.ipc.RemoteFirewallClient
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.AppRuleEntity
+import com.example.settings.model.AppSignatureInfo
 import com.example.settings.model.ConditionScope
 import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.ConnectionState
@@ -50,6 +51,7 @@ data class FirewallUiState(
     val apps: List<AppWithRule> = emptyList(),
     val domainRules: List<DomainRuleEntity> = emptyList(),
     val logs: List<ConnectionLogEntity> = emptyList(),
+    val protectedSignaturePackages: Set<String> = emptySet(),
     val isRefreshingApps: Boolean = false
 )
 
@@ -86,6 +88,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         client.appRules,
         client.domainRules,
         client.logs,
+        client.appSignatures,
         _isRefreshingApps
     ) { values ->
         val connState = values[0] as ConnectionState
@@ -101,7 +104,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val domainRules = values[7] as List<DomainRuleEntity>
         @Suppress("UNCHECKED_CAST")
         val logs = values[8] as List<ConnectionLogEntity>
-        val refreshing = values[9] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val signatures = values[9] as List<AppSignatureInfo>
+        val refreshing = values[10] as Boolean
 
         val rulesMap = appRules.associateBy { it.packageName }
         val combinedApps = installed.map { info ->
@@ -129,6 +134,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             apps = combinedApps,
             domainRules = domainRules,
             logs = logs,
+            protectedSignaturePackages = signatures.mapTo(HashSet(signatures.size)) { it.packageName },
             isRefreshingApps = refreshing
         )
     }.stateIn(
@@ -306,6 +312,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setManualProviderOverride(provider: FilterProvider?) {
         viewModelScope.launch {
             client.setManualProviderOverride(provider)
+        }
+    }
+
+    fun setAdvancedSignatureProtection(enabled: Boolean) {
+        viewModelScope.launch {
+            client.setAdvancedSignatureProtection(enabled)
         }
     }
 

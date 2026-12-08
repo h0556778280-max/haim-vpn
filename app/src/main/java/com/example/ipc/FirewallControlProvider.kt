@@ -35,6 +35,7 @@ class FirewallControlProvider : ContentProvider() {
         addURI(FirewallIpcContract.AUTHORITY, "app_rules", CODE_APP_RULES)
         addURI(FirewallIpcContract.AUTHORITY, "domain_rules", CODE_DOMAIN_RULES)
         addURI(FirewallIpcContract.AUTHORITY, "logs", CODE_LOGS)
+        addURI(FirewallIpcContract.AUTHORITY, "signatures", CODE_SIGNATURES)
     }
 
     override fun onCreate(): Boolean {
@@ -79,6 +80,12 @@ class FirewallControlProvider : ContentProvider() {
                     c.repository.recentLogsFlow.drop(1).conflate().collect {
                         resolver.notifyChange(FirewallIpcContract.URI_LOGS, null)
                         delay(400L)
+                    }
+                }
+                launch {
+                    c.repository.appSignaturesFlow.drop(1).conflate().collect {
+                        resolver.notifyChange(FirewallIpcContract.URI_SIGNATURES, null)
+                        resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
                     }
                 }
             }
@@ -137,7 +144,9 @@ class FirewallControlProvider : ContentProvider() {
                         set.etrogKeywords,
                         set.manualProviderOverride?.name,
                         set.domainMatchMode.name,
-                        set.logGroupingMode.name
+                        set.logGroupingMode.name,
+                        if (set.advancedSignatureProtection) 1 else 0,
+                        c.repository.getAllAppSignaturesSync().size
                     )
                 )
                 cursor.setNotificationUri(context?.contentResolver, uri)
@@ -220,6 +229,21 @@ class FirewallControlProvider : ContentProvider() {
                             l.reason,
                             l.transport.name,
                             l.provider.name
+                        )
+                    )
+                }
+                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor
+            }
+            CODE_SIGNATURES -> {
+                val sigs = c.repository.getAllAppSignaturesSync()
+                val cursor = MatrixCursor(SIGNATURES_COLUMNS, sigs.size)
+                sigs.forEach { s ->
+                    cursor.addRow(
+                        arrayOf<Any?>(
+                            s.packageName,
+                            s.signatureSha256,
+                            s.recordedAt
                         )
                     )
                 }
@@ -422,6 +446,14 @@ class FirewallControlProvider : ContentProvider() {
                         result.putBoolean(FirewallIpcContract.KEY_CA_INSTALLED, installed)
                         resolver?.notifyChange(FirewallIpcContract.URI_STATUS, null)
                     }
+                    FirewallIpcContract.METHOD_SET_ADVANCED_SIGNATURE_PROTECTION -> {
+                        val enabled = extras?.getBoolean(FirewallIpcContract.KEY_ENABLED, false) ?: false
+                        repo.setAdvancedSignatureProtection(enabled)
+                        resolver?.notifyChange(FirewallIpcContract.URI_STATUS, null)
+                        resolver?.notifyChange(FirewallIpcContract.URI_SIGNATURES, null)
+                        resolver?.notifyChange(FirewallIpcContract.URI_APP_RULES, null)
+                        resolver?.notifyChange(FirewallIpcContract.URI_DOMAIN_RULES, null)
+                    }
                 }
             }
             if (!result.containsKey(FirewallIpcContract.KEY_OK)) {
@@ -450,6 +482,7 @@ class FirewallControlProvider : ContentProvider() {
         private const val CODE_APP_RULES = 3
         private const val CODE_DOMAIN_RULES = 4
         private const val CODE_LOGS = 5
+        private const val CODE_SIGNATURES = 6
 
         val STATUS_COLUMNS = arrayOf(
             "vpn_running", "vpn_always_on", "active_tcp", "active_udp",
@@ -460,7 +493,8 @@ class FirewallControlProvider : ContentProvider() {
             "set_vpn_desired", "set_default_new_app", "set_default_system_app",
             "set_global_domain_mode", "set_logging_enabled", "set_show_system_apps",
             "set_auto_probe", "set_nf_url", "set_etrog_host", "set_etrog_keywords",
-            "set_manual_provider", "set_domain_match_mode", "set_log_grouping_mode"
+            "set_manual_provider", "set_domain_match_mode", "set_log_grouping_mode",
+            "set_advanced_sig_protection", "protected_sig_count"
         )
 
         val APPS_COLUMNS = arrayOf("package_name", "uid", "label", "is_system")
@@ -479,5 +513,7 @@ class FirewallControlProvider : ContentProvider() {
             "id", "timestamp", "uid", "package_name", "app_label", "dst_ip", "dst_port",
             "protocol", "domain", "allowed", "reason", "transport", "provider"
         )
+
+        val SIGNATURES_COLUMNS = arrayOf("package_name", "signature_sha256", "recorded_at")
     }
 }

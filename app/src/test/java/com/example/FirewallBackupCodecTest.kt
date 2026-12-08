@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.backup.FirewallBackupCodec
 import com.example.data.db.AppRuleEntity
+import com.example.data.db.AppSignatureEntity
 import com.example.data.db.DomainRuleEntity
 import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
@@ -33,7 +34,8 @@ class FirewallBackupCodecTest {
             netfreeProbeUrl = "https://custom.netfree.test/probe",
             etrogProbeHost = "custom.etrog.test",
             etrogKeywords = "etrog,custom",
-            manualProviderOverride = FilterProvider.NETFREE
+            manualProviderOverride = FilterProvider.NETFREE,
+            advancedSignatureProtection = true
         )
         val originalAppRules = listOf(
             AppRuleEntity(
@@ -81,11 +83,19 @@ class FirewallBackupCodecTest {
                 createdAt = 1700000002500L
             )
         )
+        val originalSignatures = listOf(
+            AppSignatureEntity(
+                packageName = "com.example.ghg",
+                signatureSha256 = "A1B2C3D4E5F6",
+                recordedAt = 1700000002800L
+            )
+        )
 
         val json = FirewallBackupCodec.encode(
             settings = originalSettings,
             appRules = originalAppRules,
             domainRules = originalDomainRules,
+            appSignatures = originalSignatures,
             exportedAtMs = 1700000003000L
         )
         val decoded = FirewallBackupCodec.decode(json)
@@ -102,6 +112,7 @@ class FirewallBackupCodecTest {
         assertEquals("custom.etrog.test", decoded.settings.etrogProbeHost)
         assertEquals("etrog,custom", decoded.settings.etrogKeywords)
         assertEquals(FilterProvider.NETFREE, decoded.settings.manualProviderOverride)
+        assertEquals(true, decoded.settings.advancedSignatureProtection)
 
         assertEquals(1, decoded.appRules.size)
         assertEquals("com.android.chrome", decoded.appRules[0].packageName)
@@ -123,6 +134,10 @@ class FirewallBackupCodecTest {
         assertEquals("s.h", decoded.domainRules[2].pattern)
         assertEquals("/gg/rr", decoded.domainRules[2].pathPattern)
         assertEquals(false, decoded.domainRules[2].includeSubpaths)
+
+        assertEquals(1, decoded.appSignatures.size)
+        assertEquals("com.example.ghg", decoded.appSignatures[0].packageName)
+        assertEquals("A1B2C3D4E5F6", decoded.appSignatures[0].signatureSha256)
     }
 
     @Test(expected = IllegalArgumentException::class)
