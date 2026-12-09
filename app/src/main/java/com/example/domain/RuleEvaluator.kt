@@ -321,6 +321,18 @@ class RuleEvaluator(private val ownPackageName: String) {
                         )
                     }
 
+                    // Path-only whitelist can be enforced only where the path is observable (HTTPS decryption on 443,
+                    // plaintext HTTP on 80; 53 is DNS resolution). On any other port, allowing the host would open it entirely (fail-open).
+                    if (matchedHostWhitelist == null && !isTcpSynPhase &&
+                        destinationPort != 443 && destinationPort != 80 && destinationPort != 53
+                    ) {
+                        return EvaluationResult(
+                            verdict = FlowVerdict.BLOCK,
+                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                            reason = "נחסם: כלל נתיב נתמך רק בפורט 80/443 ($normalizedDomain)"
+                        )
+                    }
+
                     // Allow DNS/HTTP resolution for a host with path whitelist so TLS/HTTP path stage can decide
                     return EvaluationResult(
                         verdict = FlowVerdict.ALLOW,
