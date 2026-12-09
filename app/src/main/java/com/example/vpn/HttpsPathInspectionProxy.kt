@@ -180,6 +180,7 @@ class HttpsPathInspectionProxy(
                 soTimeout = 30_000
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     val params = sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
                     params.serverNames = listOf(SNIHostName(target.sniHost))
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         params.applicationProtocols = arrayOf("http/1.1")
@@ -308,12 +309,23 @@ class HttpsPathInspectionProxy(
         }
     }
 
+    private fun escapeHtml(text: String): String = buildString(text.length) {
+        for (c in text) when (c) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(c)
+        }
+    }
+
     private fun writeForbiddenResponse(out: OutputStream, blockedUrl: String) {
         val body = """
             <!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>נחסם</title></head>
             <body style="font-family:sans-serif;text-align:center;padding:32px;background:#101418;color:#f1f5f9;">
             <h2>הכתובת נחסמה על ידי חומת הרשת</h2>
-            <p dir="ltr" style="color:#f87171;">$blockedUrl</p>
+            <p dir="ltr" style="color:#f87171;">${escapeHtml(blockedUrl)}</p>
             </body></html>
         """.trimIndent().toByteArray(Charsets.UTF_8)
         val headers = (
