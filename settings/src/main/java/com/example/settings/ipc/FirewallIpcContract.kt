@@ -74,4 +74,8 @@ object FirewallIpcContract {
     const val KEY_DOMAIN_RULES_COUNT = "domain_rules_count"
     const val KEY_CERT_BYTES = "cert_bytes"
     const val KEY_CA_INSTALLED = "ca_installed"
+
+    // Optional query parameters for paged reads of list URIs
+    const val QUERY_OFFSET = "offset"
+    const val QUERY_LIMIT = "limit"
 }
