@@ -11,6 +11,7 @@ import com.example.data.model.FilterProvider
 import com.example.data.model.NetworkContext
 import com.example.data.model.NetworkTransport
 import com.example.data.preferences.FirewallSettings
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 enum class FlowVerdict {
@@ -38,6 +39,18 @@ data class RuleSnapshot(
 class RuleEvaluator(private val ownPackageName: String) {
 
     private val snapshotRef = AtomicReference(RuleSnapshot(ownPackageName = ownPackageName))
+
+    // Packages whose signature check is still in flight: blocked immediately (lock-free) so the
+    // packet-processing thread never has to wait on the database.
+    private val quarantinedPackages: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun quarantinePackage(packageName: String) {
+        quarantinedPackages.add(packageName)
+    }
+
+    fun releaseQuarantine(packageName: String) {
+        quarantinedPackages.remove(packageName)
+    }
 
     fun updateSnapshot(
         settings: FirewallSettings,
@@ -83,6 +96,9 @@ class RuleEvaluator(private val ownPackageName: String) {
         val snap = snapshotRef.get()
         if (packageName == snap.ownPackageName) {
             return AppRuleAction.ALLOW to DomainFilterMode.BLACKLIST_ONLY
+        }
+        if (packageName != null && quarantinedPackages.contains(packageName)) {
+            return AppRuleAction.BLOCK to DomainFilterMode.WHITELIST_ONLY
         }
 
         val isSystem = packageName != null && (

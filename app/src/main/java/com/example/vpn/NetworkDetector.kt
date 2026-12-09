@@ -60,6 +60,9 @@ class NetworkDetector(
 
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            // Our own VPN network also fires onAvailable; it is not a physical change.
+            val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
             refreshPhysicalState(triggerProbe = true)
         }
 
@@ -216,10 +219,21 @@ class NetworkDetector(
         )
         _networkContext.value = updated
 
-        if (net != null && manual == null && (forceProbe || (triggerProbe && settings.autoProbeOnNetworkChange))) {
+        val handle = net?.networkHandle ?: 0L
+        val now = android.os.SystemClock.elapsedRealtime()
+        val sameNetworkRecently = handle == lastProbedNetworkHandle && now - lastProbeStartedMs < MIN_PROBE_INTERVAL_MS
+        if (net != null && manual == null &&
+            (forceProbe || (triggerProbe && settings.autoProbeOnNetworkChange && !sameNetworkRecently))
+        ) {
+            lastProbedNetworkHandle = handle
+            lastProbeStartedMs = now
             runProbeAsync(net, linkProps, settings)
         }
     }
+
+    @Volatile private var lastProbedNetworkHandle: Long = 0L
+    @Volatile private var lastProbeStartedMs: Long = 0L
+    @Volatile private var caScanCache: Triple<String, Long, Pair<Boolean, Boolean>>? = null
 
     private fun runProbeAsync(
         network: Network,
@@ -296,14 +310,19 @@ class NetworkDetector(
             val addrs = network.getAllByName(host)
             val targetAddr = addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull() ?: return null
             val socket = Socket()
-            if (protector != null) {
-                protector(socket)
-            } else {
-                network.bindSocket(socket)
+            try {
+                if (protector != null) {
+                    if (!protector(socket)) throw java.io.IOException("protect() failed")
+                } else {
+                    network.bindSocket(socket)
+                }
+                socket.soTimeout = timeoutMs
+                socket.connect(InetSocketAddress(targetAddr, port), timeoutMs)
+                socket
+            } catch (e: Exception) {
+                runCatching { socket.close() }
+                throw e
             }
-            socket.soTimeout = timeoutMs
-            socket.connect(InetSocketAddress(targetAddr, port), timeoutMs)
-            socket
         }.getOrNull()
     }
 
@@ -381,6 +400,16 @@ class NetworkDetector(
     }
 
     private fun inspectInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        caScanCache?.let { (kw, at, res) ->
+            if (kw == settings.etrogKeywords && now - at < 60_000L) return res
+        }
+        val res = scanInstalledCaCerts(settings)
+        caScanCache = Triple(settings.etrogKeywords, now, res)
+        return res
+    }
+
+    private fun scanInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
         val etrogWords = settings.etrogKeywords
             .split(',', ';')
             .map { it.trim().lowercase() }
@@ -427,6 +456,8 @@ class NetworkDetector(
     }.socketFactory
 
     companion object {
+        private const val MIN_PROBE_INTERVAL_MS = 30_000L
+
         fun providerLabel(provider: FilterProvider): String = when (provider) {
             FilterProvider.NETFREE -> "נטפרי (NetFree)"
             FilterProvider.ETROG -> "אתרוג (Etrog)"

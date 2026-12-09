@@ -24,7 +24,9 @@ import com.example.domain.AppSignatureVerifier
 import com.example.domain.RuleEvaluator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,7 +34,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -73,14 +74,17 @@ class FirewallRepository(
     init {
         repoScope.launch {
             dao.observeAllAppRules().collect { list ->
-                latestAppRulesMap.clear()
-                list.forEach { latestAppRulesMap[it.packageName] = it }
+                // Update in place (no clear()) so readers never observe an empty map mid-refresh.
+                val fresh = list.associateBy { it.packageName }
+                latestAppRulesMap.keys.retainAll(fresh.keys)
+                latestAppRulesMap.putAll(fresh)
             }
         }
         repoScope.launch {
             dao.observeAllAppSignatures().collect { list ->
-                recordedSignaturesMap.clear()
-                list.forEach { recordedSignaturesMap[it.packageName] = it }
+                val fresh = list.associateBy { it.packageName }
+                recordedSignaturesMap.keys.retainAll(fresh.keys)
+                recordedSignaturesMap.putAll(fresh)
             }
         }
         repoScope.launch {
@@ -106,7 +110,11 @@ class FirewallRepository(
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    suspend fun refreshInstalledApps() = withContext(Dispatchers.IO) {
+    /**
+     * @param reconcileSignatures set to false for package-event driven refreshes: the affected
+     * package was already reconciled individually, so a full signature sweep is wasted work.
+     */
+    suspend fun refreshInstalledApps(reconcileSignatures: Boolean = true): Unit = withContext(Dispatchers.IO) {
         val flags = PackageManager.GET_META_DATA
         val packages = packageManager.getInstalledPackages(flags)
         val ownPkg = context.packageName
@@ -150,7 +158,23 @@ class FirewallRepository(
         _installedApps.value = result
 
         // Verify or record configured app signatures whenever app inventory refreshes
-        reconcileAllConfiguredAppSignatures(recordMissing = true)
+        if (reconcileSignatures) {
+            reconcileAllConfiguredAppSignatures(recordMissing = true)
+        }
+    }
+
+    private var scheduledRefreshJob: Job? = null
+    private val scheduledRefreshLock = Any()
+
+    /** Coalesces bursts of package events (e.g. Play auto-updates) into a single inventory refresh. */
+    private fun scheduleInstalledAppsRefresh() {
+        synchronized(scheduledRefreshLock) {
+            scheduledRefreshJob?.cancel()
+            scheduledRefreshJob = repoScope.launch {
+                delay(1_500L)
+                runCatching { refreshInstalledApps(reconcileSignatures = false) }
+            }
+        }
     }
 
     fun getAppIcon(packageName: String): Drawable? {
@@ -178,8 +202,15 @@ class FirewallRepository(
                     val recorded = recordedSignaturesMap[candidate] ?: continue
                     val current = AppSignatureVerifier.readPackageSignatureInfo(packageManager, candidate)
                     if (current != null && !AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, current)) {
-                        runBlocking {
-                            reconcilePackageSignature(candidate, recordMissing = false)
+                        // This runs on the packet-processing thread: never block it on the DB.
+                        // Block the package instantly (in memory) and reconcile in the background.
+                        ruleEvaluator.quarantinePackage(candidate)
+                        repoScope.launch {
+                            try {
+                                reconcilePackageSignature(candidate, recordMissing = false)
+                            } finally {
+                                ruleEvaluator.releaseQuarantine(candidate)
+                            }
                         }
                     }
                 }
@@ -238,13 +269,13 @@ class FirewallRepository(
         // Keep AppRuleEntity, per-app DomainRuleEntity, and AppSignatureEntity untouched!
         // When reinstalled later, same signature keeps rules and different signature resets them.
         clearRuntimeCachesForPackage(packageName)
-        refreshInstalledApps()
+        scheduleInstalledAppsRefresh()
     }
 
     suspend fun onPackageInstalledOrReplaced(packageName: String) = withContext(Dispatchers.IO) {
         clearRuntimeCachesForPackage(packageName)
         reconcilePackageSignature(packageName, recordMissing = true)
-        refreshInstalledApps()
+        scheduleInstalledAppsRefresh()
     }
 
     suspend fun reconcileAllConfiguredAppSignatures(recordMissing: Boolean = true) = withContext(Dispatchers.IO) {
@@ -375,8 +406,12 @@ class FirewallRepository(
         if (packageName == context.packageName || packageName.startsWith("uid:")) return
         val enabled = settingsRepository.settingsFlow.first().advancedSignatureProtection
         if (!enabled) return
+        // Already recorded: never overwrite here (that would "launder" a replaced app's signature
+        // and let it inherit old rules), and skip the expensive PackageManager lookup entirely.
+        if (recordedSignaturesMap.containsKey(packageName)) return
         val info = AppSignatureVerifier.readPackageSignatureInfo(packageManager, packageName) ?: return
         signatureMutex.withLock {
+            if (dao.getAppSignatureSync(packageName) != null) return@withLock
             val entity = AppSignatureEntity(packageName, info.primarySha256)
             dao.upsertAppSignature(entity)
             recordedSignaturesMap[packageName] = entity
@@ -608,6 +643,8 @@ class FirewallRepository(
     fun getAllDomainRulesSync(): List<DomainRuleEntity> = dao.getAllDomainRulesSync()
 
     fun getAllAppSignaturesSync(): List<AppSignatureEntity> = dao.getAllAppSignaturesSync()
+
+    fun countAppSignaturesSync(): Int = dao.countAppSignaturesSync()
 
     fun getRecentLogsSync(limit: Int = 250): List<ConnectionLogEntity> = dao.getRecentLogsSync(limit)
 

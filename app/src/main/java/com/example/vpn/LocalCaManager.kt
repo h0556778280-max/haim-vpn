@@ -182,8 +182,27 @@ class LocalCaManager(private val caDir: File) {
         }
     }
 
+    @Volatile private var caInstalledCache: Boolean = false
+    @Volatile private var caInstalledCheckedAtMs: Long = 0L
+
+    /** Cached (60s) – the full AndroidCAStore scan is expensive and was called per handshake/probe. */
     fun isCaInstalledInAndroidStore(): Boolean {
-        val caBytes = runCatching { getOrCreateCa().first.encoded }.getOrNull() ?: return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (caInstalledCheckedAtMs != 0L && now - caInstalledCheckedAtMs < 60_000L) return caInstalledCache
+        val result = scanCaInstalledInAndroidStore()
+        caInstalledCache = result
+        caInstalledCheckedAtMs = now
+        return result
+    }
+
+    private fun scanCaInstalledInAndroidStore(): Boolean {
+        val caCert = runCatching { getOrCreateCa().first }.getOrNull() ?: return false
+        val caBytes = runCatching { caCert.encoded }.getOrNull() ?: return false
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null, null)
+            return ks.getCertificateAlias(caCert) != null
+        }
         return runCatching {
             val ks = KeyStore.getInstance("AndroidCAStore")
             ks.load(null, null)

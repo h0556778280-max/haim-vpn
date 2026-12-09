@@ -48,7 +48,7 @@ class FirewallControlProvider : ContentProvider() {
                 launch {
                     FirewallVpnService.vpnStats.collect {
                         resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
-                        delay(250L)
+                        delay(1000L)
                     }
                 }
                 launch {
@@ -146,7 +146,7 @@ class FirewallControlProvider : ContentProvider() {
                         set.domainMatchMode.name,
                         set.logGroupingMode.name,
                         if (set.advancedSignatureProtection) 1 else 0,
-                        c.repository.getAllAppSignaturesSync().size
+                        c.repository.countAppSignaturesSync()
                     )
                 )
                 cursor.setNotificationUri(context?.contentResolver, uri)

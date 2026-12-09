@@ -127,6 +127,7 @@ class HttpsPathInspectionProxy(
     private fun handleMitmSession(clientSock: Socket, target: MitmTarget) {
         var clientSsl: SSLSocket? = null
         var upstreamSsl: SSLSocket? = null
+        var rawUpstream: Socket? = null
         try {
             clientSock.tcpNoDelay = true
             clientSock.soTimeout = 30_000
@@ -164,13 +165,14 @@ class HttpsPathInspectionProxy(
                 return
             }
 
-            val rawUpstream = Socket()
-            vpnService.protect(rawUpstream)
-            rawUpstream.tcpNoDelay = true
-            rawUpstream.connect(InetSocketAddress(target.dstAddress, target.dstPort), 12_000)
+            val rawSocket = Socket()
+            rawUpstream = rawSocket
+            if (!vpnService.protect(rawSocket)) throw java.io.IOException("protect() failed")
+            rawSocket.tcpNoDelay = true
+            rawSocket.connect(InetSocketAddress(target.dstAddress, target.dstPort), 12_000)
 
             upstreamSsl = (caManager.upstreamSslSocketFactory.createSocket(
-                rawUpstream,
+                rawSocket,
                 target.sniHost,
                 target.dstPort,
                 true
@@ -301,6 +303,7 @@ class HttpsPathInspectionProxy(
         } finally {
             runCatching { clientSsl?.close() }
             runCatching { upstreamSsl?.close() }
+            runCatching { rawUpstream?.close() }
             runCatching { clientSock.close() }
         }
     }
