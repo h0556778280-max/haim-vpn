@@ -499,7 +499,11 @@ class TunSessionEngine(
                 networkContext = netCtx
             )
 
-            val isHttpOrTlsPort = pkt.dstPort == 443 || pkt.dstPort == 80
+            // 80/443 are always inspected. Other ports are inspected only when the (DNS-learned) host has a path rule,
+            // so server-first protocols and unrelated traffic are never delayed or decrypted.
+            val isHttpOrTlsPort = pkt.dstPort == 443 || pkt.dstPort == 80 ||
+                (eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER &&
+                    repository.ruleEvaluator.hostHasPathRule(pkg, cachedDomain, netCtx))
             val deferForPortInspection = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER && isHttpOrTlsPort
 
             if (eval.verdict == FlowVerdict.BLOCK && !deferForPortInspection) {
@@ -592,8 +596,12 @@ class TunSessionEngine(
 
                     var extractedHost: String? = null
                     var extractedHttpPath: String? = null
+                    var tlsDetected = false
                     when (pkt.dstPort) {
-                        443 -> extractedHost = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                        443 -> {
+                            extractedHost = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
+                            tlsDetected = extractedHost != null
+                        }
                         80 -> {
                             val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
                             extractedHost = hp?.first
@@ -603,6 +611,7 @@ class TunSessionEngine(
                             val tls = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
                             if (tls != null) {
                                 extractedHost = tls
+                                tlsDetected = true
                             } else {
                                 val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
                                 extractedHost = hp?.first
@@ -634,7 +643,8 @@ class TunSessionEngine(
                         destinationPort = pkt.dstPort,
                         isTcpSynPhase = false,
                         networkContext = netCtx,
-                        path = extractedHttpPath
+                        path = extractedHttpPath,
+                        isTlsTraffic = tlsDetected
                     )
                     if (eval.verdict == FlowVerdict.BLOCK) {
                         blockedPackets.incrementAndGet()

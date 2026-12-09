@@ -151,15 +151,37 @@ class RuleEvaluator(private val ownPackageName: String) {
         return baseAction to effectiveMode
     }
 
+    /**
+     * True when the host has at least one enabled path rule for this app (so its traffic may need content inspection).
+     * Hosts with only host-level rules, or no rules, never need decryption.
+     */
+    fun hostHasPathRule(packageName: String?, domain: String?, networkContext: NetworkContext): Boolean {
+        val normalized = domain?.let { normalizeDomain(it) }?.takeIf { it.isNotEmpty() } ?: return false
+        val snap = snapshotRef.get()
+        val appSpecific = if (packageName != null) snap.perAppDomainRules[packageName].orEmpty() else emptyList()
+        return (appSpecific + snap.globalDomainRules).any {
+            !it.pathPattern.isNullOrBlank() &&
+                scopeMatches(it.scope, networkContext) &&
+                domainMatches(normalized, it.pattern, it.matchMode)
+        }
+    }
+
     fun evaluate(
         packageName: String?,
         domain: String?,
         destinationPort: Int,
         isTcpSynPhase: Boolean,
         networkContext: NetworkContext,
-        path: String? = null
+        path: String? = null,
+        /**
+         * Payload kind seen on a TCP flow at the content-inspection stage:
+         * true = TLS ClientHello, false = neither TLS nor an HTTP request with a path, null = not a content stage
+         * (DNS / SYN / re-evaluation) where only port 443 is assumed to be TLS.
+         */
+        isTlsTraffic: Boolean? = null
     ): EvaluationResult {
         val snap = snapshotRef.get()
+        val tlsInspectable = isTlsTraffic ?: (destinationPort == 443)
         val (effectiveAction, domainMode) = resolveEffectiveAppAction(packageName, networkContext)
 
         when (effectiveAction) {
@@ -301,9 +323,20 @@ class RuleEvaluator(private val ownPackageName: String) {
                         )
                     }
 
-                    val needsTlsPathInspection = !isTcpSynPhase &&
-                        destinationPort == 443 &&
-                        (anyMatchingPathBlacklist || (matchedHostWhitelist == null && anyMatchingPathWhitelist))
+                    val needsPathCheck = anyMatchingPathBlacklist ||
+                        (matchedHostWhitelist == null && anyMatchingPathWhitelist)
+
+                    // Path rule applies but the payload is neither decryptable TLS nor a parsed HTTP request:
+                    // the path can never be verified, so the whole host is blocked (never fail-open).
+                    if (needsPathCheck && !isTcpSynPhase && isTlsTraffic == false) {
+                        return EvaluationResult(
+                            verdict = FlowVerdict.BLOCK,
+                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                            reason = "נחסם: לא ניתן לפענח לבדיקת נתיב ($normalizedDomain)"
+                        )
+                    }
+
+                    val needsTlsPathInspection = !isTcpSynPhase && tlsInspectable && needsPathCheck
 
                     if (needsTlsPathInspection) {
                         return EvaluationResult(
@@ -321,18 +354,6 @@ class RuleEvaluator(private val ownPackageName: String) {
                         )
                     }
 
-                    // Path-only whitelist can be enforced only where the path is observable (HTTPS decryption on 443,
-                    // plaintext HTTP on 80; 53 is DNS resolution). On any other port, allowing the host would open it entirely (fail-open).
-                    if (matchedHostWhitelist == null && !isTcpSynPhase &&
-                        destinationPort != 443 && destinationPort != 80 && destinationPort != 53
-                    ) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.BLOCK,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "נחסם: כלל נתיב נתמך רק בפורט 80/443 ($normalizedDomain)"
-                        )
-                    }
-
                     // Allow DNS/HTTP resolution for a host with path whitelist so TLS/HTTP path stage can decide
                     return EvaluationResult(
                         verdict = FlowVerdict.ALLOW,
@@ -342,7 +363,14 @@ class RuleEvaluator(private val ownPackageName: String) {
                 }
 
                 // BLACKLIST_ONLY mode: only decrypt TLS on 443 if this specific host has a path blacklist rule
-                if (!isTcpSynPhase && destinationPort == 443 && anyMatchingPathBlacklist) {
+                if (anyMatchingPathBlacklist && !isTcpSynPhase && isTlsTraffic == false) {
+                    return EvaluationResult(
+                        verdict = FlowVerdict.BLOCK,
+                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
+                        reason = "נחסם: לא ניתן לפענח לבדיקת נתיב ($normalizedDomain)"
+                    )
+                }
+                if (!isTcpSynPhase && tlsInspectable && anyMatchingPathBlacklist) {
                     return EvaluationResult(
                         verdict = FlowVerdict.INSPECT_HTTPS_PATH,
                         effectiveAppAction = AppRuleAction.DOMAIN_FILTER,

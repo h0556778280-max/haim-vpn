@@ -18,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -195,6 +196,12 @@ class NetworkDetector(
 
         val manual = settings.manualProviderOverride
         val prev = _networkContext.value
+        val currentHandle = net?.networkHandle ?: 0L
+        val networkChanged = currentHandle != lastSeenNetworkHandle
+        if (networkChanged) {
+            lastSeenNetworkHandle = currentHandle
+            probeJob?.cancel() // a probe of the previous network must not label the new one
+        }
         val (hasNetfreeCert, hasEtrogCert) = inspectInstalledCaCerts(settings)
         val hasLocalCa = localCaManager?.isCaInstalledInAndroidStore() == true
 
@@ -204,7 +211,8 @@ class NetworkDetector(
             carrierOrNetworkName = carrierName,
             interfaceName = iface,
             dnsServers = dnsStrings,
-            provider = manual ?: if (net == null) FilterProvider.UNKNOWN else prev.provider,
+            // Unknown network = no NetFree/Etrog assumed. A changed network never inherits the old provider.
+            provider = manual ?: if (net == null || networkChanged) FilterProvider.UNKNOWN else prev.provider,
             isManualProviderOverride = manual != null,
             netfreeCertInstalled = hasNetfreeCert,
             etrogCertInstalled = hasEtrogCert,
@@ -213,17 +221,22 @@ class NetworkDetector(
                 "בחירה ידנית: ${providerLabel(manual)}"
             } else if (net == null) {
                 "אין רשת פעילה"
+            } else if (networkChanged) {
+                "לא זוהה סינון (ממתין לבדיקה)"
             } else {
                 prev.probeSummary
-            }
+            },
+            lastProbeTimestampMs = if (networkChanged) 0L else prev.lastProbeTimestampMs
         )
         _networkContext.value = updated
 
-        val handle = net?.networkHandle ?: 0L
+        val handle = currentHandle
         val now = android.os.SystemClock.elapsedRealtime()
         val sameNetworkRecently = handle == lastProbedNetworkHandle && now - lastProbeStartedMs < MIN_PROBE_INTERVAL_MS
+        // Automatic probes only matter (and only cost battery) while the VPN engine is filtering traffic.
+        val engineActive = FirewallVpnService.vpnStats.value.isRunning
         if (net != null && manual == null &&
-            (forceProbe || (triggerProbe && settings.autoProbeOnNetworkChange && !sameNetworkRecently))
+            (forceProbe || (triggerProbe && engineActive && settings.autoProbeOnNetworkChange && !sameNetworkRecently))
         ) {
             lastProbedNetworkHandle = handle
             lastProbeStartedMs = now
@@ -231,6 +244,7 @@ class NetworkDetector(
         }
     }
 
+    @Volatile private var lastSeenNetworkHandle: Long = 0L
     @Volatile private var lastProbedNetworkHandle: Long = 0L
     @Volatile private var lastProbeStartedMs: Long = 0L
     @Volatile private var caScanCache: Triple<String, Long, Pair<Boolean, Boolean>>? = null
@@ -243,6 +257,8 @@ class NetworkDetector(
         probeJob?.cancel()
         probeJob = scope.launch {
             val result = executeDetectionProbe(network, linkProps, settings)
+            // Drop stale results: probe cancelled, or the active network changed while it ran.
+            if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
             // Only apply if manual override wasn't enabled during probe
             if (latestSettings.get().manualProviderOverride == null) {
                 _networkContext.value = _networkContext.value.copy(

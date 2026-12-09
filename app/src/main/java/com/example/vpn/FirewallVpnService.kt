@@ -162,6 +162,11 @@ class FirewallVpnService : VpnService() {
         notifyStatusChanged()
         engine.start()
 
+        // Automatic probes are skipped while the engine is off; identify the network now that it is filtering.
+        if (container.ruleEvaluator.getCurrentSettings().autoProbeOnNetworkChange) {
+            container.networkDetector.triggerManualProbe()
+        }
+
         serviceScope.launch {
             container.settingsRepository.setVpnDesiredEnabled(true)
         }
