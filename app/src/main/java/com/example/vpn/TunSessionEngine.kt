@@ -34,6 +34,7 @@ import java.nio.channels.SocketChannel
 import java.util.Collections
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -70,6 +71,10 @@ class TunSessionEngine(
 
     private val commandQueue = ConcurrentLinkedQueue<EngineCommand>()
     private val tunWriteQueue = ConcurrentLinkedQueue<ByteArray>()
+
+    // ConcurrentLinkedQueue.size() is O(n); keep explicit counters for the hot paths.
+    private val tunWriteQueueSize = AtomicInteger(0)
+    private val pendingInboundPackets = AtomicInteger(0)
     private val logBuffer = ConcurrentLinkedQueue<ConnectionLogEntity>()
 
     private val selectorRef = AtomicReference<Selector?>(null)
@@ -301,6 +306,11 @@ class TunSessionEngine(
             val copy = readBuffer.copyOf(len)
             commandQueue.offer(EngineCommand.HandlePacket(parsed, copy, len))
             selectorRef.get()?.wakeup()
+            // Backpressure: if the engine falls behind, slow the reader instead of growing memory without bound.
+            // The kernel TUN queue then drops excess packets and TCP retransmits.
+            if (pendingInboundPackets.incrementAndGet() > MAX_PENDING_INBOUND) {
+                try { Thread.sleep(2) } catch (_: InterruptedException) { break }
+            }
         }
     }
 
@@ -313,10 +323,10 @@ class TunSessionEngine(
         (session.serverSeq - session.lastAckedByClient) and 0xFFFFFFFFL
 
     private fun shouldPauseRead(session: TcpSession): Boolean =
-        tunWriteQueue.size > 256 || inFlightToClient(session) >= session.clientWindow.toLong()
+        tunWriteQueueSize.get() > 256 || inFlightToClient(session) >= session.clientWindow.toLong()
 
     private fun pauseRead(session: TcpSession, sk: SelectionKey) {
-        if (tunWriteQueue.size > 256) readsPausedForQueue.set(true)
+        if (tunWriteQueueSize.get() > 256) readsPausedForQueue.set(true)
         sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
     }
 
@@ -343,6 +353,7 @@ class TunSessionEngine(
 
     private fun enqueueTunWrite(packetBytes: ByteArray) {
         tunWriteQueue.offer(packetBytes)
+        tunWriteQueueSize.incrementAndGet()
         synchronized(tunWriteSignal) {
             tunWriteSignal.notify()
         }
@@ -352,13 +363,14 @@ class TunSessionEngine(
         while (running.get() || tunWriteQueue.isNotEmpty()) {
             val pkt = tunWriteQueue.poll()
             if (pkt != null) {
+                tunWriteQueueSize.decrementAndGet()
                 try {
                     tunOutput.write(pkt)
                 } catch (_: Exception) {
                     if (!running.get()) break
                 }
                 // Backlog drained enough: wake the selector so paused upstream reads can resume.
-                if (tunWriteQueue.size < 64 && readsPausedForQueue.compareAndSet(true, false)) {
+                if (tunWriteQueueSize.get() < 64 && readsPausedForQueue.compareAndSet(true, false)) {
                     commandQueue.offer(EngineCommand.ResumeReads)
                     selectorRef.get()?.wakeup()
                 }
@@ -392,6 +404,7 @@ class TunSessionEngine(
                     val cmd = commandQueue.poll() ?: break
                     when (cmd) {
                         is EngineCommand.HandlePacket -> {
+                            pendingInboundPackets.decrementAndGet()
                             when (cmd.packet.protocol) {
                                 PacketParser.PROTO_TCP -> handleOutboundTcp(
                                     cmd.packet, cmd.rawData, selector, tcpSessions
@@ -480,6 +493,12 @@ class TunSessionEngine(
         if (existing == null) {
             if ((flags and PacketParser.TCP_SYN) == 0 || (flags and PacketParser.TCP_ACK) != 0) {
                 // Unknown non-SYN TCP packet: reset cleanly
+                sendTcpReset(pkt)
+                return
+            }
+
+            if (tcpSessions.size >= MAX_TCP_SESSIONS) {
+                // Resource guard: refuse new connections instead of exhausting file descriptors.
                 sendTcpReset(pkt)
                 return
             }
@@ -924,6 +943,7 @@ class TunSessionEngine(
             pkt.ipVersion, PacketParser.PROTO_UDP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort
         )
         val existing = udpSessions[key]
+        if (existing == null && udpSessions.size >= MAX_UDP_SESSIONS) return
 
         val uid = existing?.uid ?: resolveUid(PacketParser.PROTO_UDP, pkt)
         val pkg = existing?.packageName ?: repository.resolvePackageForUid(uid)
@@ -1086,17 +1106,30 @@ class TunSessionEngine(
         }
     }
 
+    // getConnectionOwnerUid is a binder call. Cache by full 4-tuple (selector thread only) with a short TTL.
+    private class UidCacheEntry(val uid: Int, val atMs: Long)
+    private val uidCache = HashMap<SessionKey, UidCacheEntry>()
+
     private fun resolveUid(protocol: Int, pkt: PacketParser.ParsedPacket): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return runCatching {
-                connectivityManager.getConnectionOwnerUid(
-                    protocol,
-                    InetSocketAddress(pkt.srcAddress, pkt.srcPort),
-                    InetSocketAddress(pkt.dstAddress, pkt.dstPort)
-                )
-            }.getOrDefault(-1)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
+        val key = SessionKey(pkt.ipVersion, protocol, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)
+        val now = android.os.SystemClock.elapsedRealtime()
+        uidCache[key]?.let { if (now - it.atMs < UID_CACHE_TTL_MS) return it.uid }
+        val uid = runCatching {
+            connectivityManager.getConnectionOwnerUid(
+                protocol,
+                InetSocketAddress(pkt.srcAddress, pkt.srcPort),
+                InetSocketAddress(pkt.dstAddress, pkt.dstPort)
+            )
+        }.getOrDefault(-1)
+        if (uid >= 0) { // never cache failures
+            if (uidCache.size >= UID_CACHE_MAX) {
+                uidCache.entries.removeAll { now - it.value.atMs >= UID_CACHE_TTL_MS }
+                if (uidCache.size >= UID_CACHE_MAX) uidCache.clear()
+            }
+            uidCache[key] = UidCacheEntry(uid, now)
         }
-        return -1
+        return uid
     }
 
     private fun sendTcpAck(session: TcpSession) {
@@ -1319,5 +1352,12 @@ class TunSessionEngine(
     private companion object {
         // No TCP window scaling is negotiated with the local client, so 16 bits is the hard cap.
         const val MAX_RECV_WINDOW = 65535
+
+        // Each session holds a socket FD; cap them so a flood of connections cannot exhaust the process FD limit.
+        const val MAX_TCP_SESSIONS = 512
+        const val MAX_UDP_SESSIONS = 192
+        const val MAX_PENDING_INBOUND = 4096
+        const val UID_CACHE_TTL_MS = 10_000L
+        const val UID_CACHE_MAX = 256
     }
 }
