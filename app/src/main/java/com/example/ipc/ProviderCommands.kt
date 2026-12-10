@@ -128,10 +128,10 @@ internal object ProviderCommands {
         // ---- Domain rules
         FirewallIpcContract.METHOD_ADD_DOMAIN_RULE to command(appAndDomainRules) {
             val added = container.repository.addDomainRule(
-                pattern = string(FirewallIpcContract.KEY_PATTERN).orEmpty(),
-                listType = enumArg(FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST,
-                scope = enumArg(FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS,
-                matchMode = enumArg(FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE,
+                rawPattern = string(FirewallIpcContract.KEY_PATTERN).orEmpty(),
+                listType = enumArg<DomainListType>(FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST,
+                scope = enumArg<ConditionScope>(FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS,
+                matchMode = enumArg<DomainMatchMode>(FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE,
                 packageName = string(FirewallIpcContract.KEY_PACKAGE_NAME),
                 includeSubpaths = bool(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, true)
             )
@@ -140,9 +140,9 @@ internal object ProviderCommands {
         FirewallIpcContract.METHOD_ADD_DOMAIN_RULES_BULK to command(appAndDomainRules) {
             val count = container.repository.addDomainRulesBulk(
                 rawLines = string(FirewallIpcContract.KEY_RAW_LINES).orEmpty(),
-                listType = enumArg(FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST,
-                scope = enumArg(FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS,
-                matchMode = enumArg(FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE,
+                listType = enumArg<DomainListType>(FirewallIpcContract.KEY_LIST_TYPE) ?: DomainListType.BLACKLIST,
+                scope = enumArg<ConditionScope>(FirewallIpcContract.KEY_SCOPE) ?: ConditionScope.ALWAYS,
+                matchMode = enumArg<DomainMatchMode>(FirewallIpcContract.KEY_MATCH_MODE) ?: DomainMatchMode.FLEXIBLE,
                 packageName = string(FirewallIpcContract.KEY_PACKAGE_NAME),
                 includeSubpaths = bool(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, true)
             )
