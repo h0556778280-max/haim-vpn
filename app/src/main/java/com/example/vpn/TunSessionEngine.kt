@@ -110,37 +110,6 @@ class TunSessionEngine(
         data object Stop : EngineCommand
     }
 
-    private data class SessionKey(
-        val ipVersion: Int,
-        val protocol: Int,
-        val srcIp: ByteArray,
-        val srcPort: Int,
-        val dstIp: ByteArray,
-        val dstPort: Int
-    ) {
-        private val cachedHash: Int = run {
-            var h = ipVersion * 31 + protocol
-            h = h * 31 + srcIp.contentHashCode()
-            h = h * 31 + srcPort
-            h = h * 31 + dstIp.contentHashCode()
-            h = h * 31 + dstPort
-            h
-        }
-
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is SessionKey) return false
-            return ipVersion == other.ipVersion &&
-                protocol == other.protocol &&
-                srcPort == other.srcPort &&
-                dstPort == other.dstPort &&
-                srcIp.contentEquals(other.srcIp) &&
-                dstIp.contentEquals(other.dstIp)
-        }
-
-        override fun hashCode(): Int = cachedHash
-    }
-
     private enum class TcpState {
         CONNECTING,
         MITM_CONNECTING,
@@ -161,24 +130,16 @@ class TunSessionEngine(
         var channel: SocketChannel,
         var selectionKey: SelectionKey?,
         var state: TcpState,
-        var clientNextSeq: Long,
-        var serverSeq: Long,
-        var clientWindow: Int,
+        val ep: TcpClientEndpoint,
         val outboundQueue: ArrayDeque<ByteBuffer> = ArrayDeque(),
         var lastActivityMs: Long = System.currentTimeMillis()
     ) {
         var bytesSentFromServer: Long = 0L
-        var lastAckedByClient: Long = serverSeq
         var sniBuffer: ByteArrayOutputStream? = null
         var isMitmSession: Boolean = false
 
         // Client -> upstream half-close is only applied once every queued byte reached the upstream.
-        var clientFinPending: Boolean = false
         var outputShutdown: Boolean = false
-
-        // Bytes ACKed to the client but not yet written upstream (drives the advertised window).
-        var queuedBytes: Int = 0
-        var windowClosedHint: Boolean = false
     }
 
     private class UdpSession(
@@ -319,11 +280,8 @@ class TunSessionEngine(
     // Set when some TCP session stopped reading upstream because the TUN write queue was full.
     private val readsPausedForQueue = AtomicBoolean(false)
 
-    private fun inFlightToClient(session: TcpSession): Long =
-        (session.serverSeq - session.lastAckedByClient) and 0xFFFFFFFFL
-
     private fun shouldPauseRead(session: TcpSession): Boolean =
-        tunWriteQueueSize.get() > 256 || inFlightToClient(session) >= session.clientWindow.toLong()
+        tunWriteQueueSize.get() > 256 || session.ep.isClientWindowFull()
 
     private fun pauseRead(session: TcpSession, sk: SelectionKey) {
         if (tunWriteQueueSize.get() > 256) readsPausedForQueue.set(true)
@@ -339,12 +297,9 @@ class TunSessionEngine(
         sk.interestOps(sk.interestOps() or SelectionKey.OP_READ)
     }
 
-    private fun advertisedWindow(session: TcpSession): Int =
-        (MAX_RECV_WINDOW - session.queuedBytes).coerceIn(0, MAX_RECV_WINDOW)
-
     /** Half-closes the upstream only after the client's FIN AND all queued data was flushed. */
     private fun maybeShutdownUpstreamOutput(session: TcpSession) {
-        if (!session.clientFinPending || session.outputShutdown) return
+        if (!session.ep.clientFinReceived || session.outputShutdown) return
         if (session.outboundQueue.isNotEmpty() || session.deferredSniCheck) return
         if (session.state == TcpState.CONNECTING || session.state == TcpState.MITM_CONNECTING) return
         session.outputShutdown = true
@@ -562,9 +517,16 @@ class TunSessionEngine(
                 channel = channel,
                 selectionKey = null,
                 state = TcpState.CONNECTING,
-                clientNextSeq = (pkt.tcpSeq + 1L) and 0xFFFFFFFFL,
-                serverSeq = serverInitialSeq,
-                clientWindow = pkt.tcpWindow.coerceAtLeast(16384)
+                ep = TcpClientEndpoint(
+                    ipVersion = pkt.ipVersion,
+                    clientIp = pkt.srcIp,
+                    clientPort = pkt.srcPort,
+                    serverIp = pkt.dstIp,
+                    serverPort = pkt.dstPort,
+                    clientIsn = pkt.tcpSeq,
+                    serverIsn = serverInitialSeq,
+                    initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384)
+                )
             )
             session.selectionKey = channel.register(selector, SelectionKey.OP_CONNECT, session)
             tcpSessions[key] = session
@@ -577,37 +539,30 @@ class TunSessionEngine(
         }
 
         existing.lastActivityMs = System.currentTimeMillis()
-        // Track the real receive window (including 0) so downstream data never overruns the client.
-        existing.clientWindow = pkt.tcpWindow
-
         // Duplicate SYN while connecting/established: re-ACK if established
         if ((flags and PacketParser.TCP_SYN) != 0) {
             return
         }
 
         if ((flags and PacketParser.TCP_ACK) != 0) {
-            // Only move the ACK pointer forward (modular compare) so stale/duplicate ACKs are ignored.
-            val advance = (pkt.tcpAck - existing.lastAckedByClient) and 0xFFFFFFFFL
-            if (advance in 1L..0x7FFFFFFFL) {
-                existing.lastAckedByClient = pkt.tcpAck
-            }
+            // Tracks the real receive window (including 0) and moves the ACK pointer forward only
+            // (modular compare), so stale/duplicate ACKs are ignored.
+            existing.ep.onClientAck(pkt.tcpAck, pkt.tcpWindow)
             // Re-enable OP_READ if the client window / TUN queue have room again
             resumeReadIfPossible(existing)
         }
 
         if (pkt.payloadLength > 0) {
             // Check sequence number to ignore retransmissions cleanly
-            if (pkt.tcpSeq == existing.clientNextSeq) {
-                existing.clientNextSeq = (existing.clientNextSeq + pkt.payloadLength) and 0xFFFFFFFFL
+            if (existing.ep.acceptPayload(pkt.tcpSeq, pkt.payloadLength)) {
                 bytesForwarded.addAndGet(pkt.payloadLength.toLong())
 
                 val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
                 existing.outboundQueue.addLast(buf)
-                existing.queuedBytes += pkt.payloadLength
 
                 if (existing.deferredSniCheck) {
                     val inspectBuf = existing.sniBuffer ?: ByteArrayOutputStream(2048).also { existing.sniBuffer = it }
-                    val remainingCap = (8192 - inspectBuf.size()).coerceAtLeast(0)
+                    val remainingCap = (PayloadSniffer.MAX_INSPECT_BYTES - inspectBuf.size()).coerceAtLeast(0)
                     if (remainingCap > 0) {
                         inspectBuf.write(rawData, pkt.payloadOffset, minOf(pkt.payloadLength, remainingCap))
                     }
@@ -639,7 +594,7 @@ class TunSessionEngine(
                         }
                     }
 
-                    val needMoreBytes = extractedHost == null && isIncompleteTlsOrHttpHeader(accumulated)
+                    val needMoreBytes = extractedHost == null && PayloadSniffer.isIncompleteTlsOrHttpHeader(accumulated)
                     if (needMoreBytes) {
                         // ACK current fragment so client sends remaining ClientHello/HTTP bytes,
                         // while holding outboundQueue from reaching the upstream server.
@@ -767,28 +722,25 @@ class TunSessionEngine(
         }
 
         if ((flags and PacketParser.TCP_FIN) != 0) {
-            // The FIN occupies the sequence number right after this segment's payload. Payload was
-            // already accounted for above, so an in-order FIN (with or without data) lines up with
-            // clientNextSeq; an already-processed (retransmitted) FIN does not and is only re-ACKed.
-            val finSeq = (pkt.tcpSeq + pkt.payloadLength) and 0xFFFFFFFFL
-            if (finSeq == existing.clientNextSeq && !existing.clientFinPending) {
-                existing.clientNextSeq = (existing.clientNextSeq + 1L) and 0xFFFFFFFFL
-                existing.clientFinPending = true
-                sendTcpAck(existing)
-                if (existing.state == TcpState.SERVER_FIN) {
-                    // Both directions are done. If upload data is still queued, handleTcpKey closes
-                    // the session right after the queue is flushed.
-                    if (existing.outboundQueue.isEmpty()) {
-                        closeTcpSession(existing, tcpSessions, sendRst = false)
+            // The FIN occupies the sequence number right after this segment's payload (already accepted above).
+            when (existing.ep.onClientFin(pkt.tcpSeq, pkt.payloadLength)) {
+                TcpClientEndpoint.FinResult.ACCEPTED -> {
+                    sendTcpAck(existing)
+                    if (existing.state == TcpState.SERVER_FIN) {
+                        // Both directions are done. If upload data is still queued, handleTcpKey closes
+                        // the session right after the queue is flushed.
+                        if (existing.outboundQueue.isEmpty()) {
+                            closeTcpSession(existing, tcpSessions, sendRst = false)
+                        }
+                    } else {
+                        // Keep CONNECTING/MITM_CONNECTING states intact (finishConnect honours the flag).
+                        if (existing.state == TcpState.ESTABLISHED) existing.state = TcpState.CLIENT_FIN
+                        // Don't cut the upload short: shut down only after the queue is flushed.
+                        maybeShutdownUpstreamOutput(existing)
                     }
-                } else {
-                    // Keep CONNECTING/MITM_CONNECTING states intact (finishConnect honours the flag).
-                    if (existing.state == TcpState.ESTABLISHED) existing.state = TcpState.CLIENT_FIN
-                    // Don't cut the upload short: shut down only after the queue is flushed.
-                    maybeShutdownUpstreamOutput(existing)
                 }
-            } else if (existing.clientFinPending) {
-                sendTcpAck(existing)
+                TcpClientEndpoint.FinResult.DUPLICATE -> sendTcpAck(existing)
+                TcpClientEndpoint.FinResult.IGNORED -> Unit
             }
         }
     }
@@ -806,24 +758,10 @@ class TunSessionEngine(
                     // A MITM session already completed the client handshake (SYN-ACK sent earlier);
                     // this connect is only the loopback leg to the inspection proxy.
                     val wasMitmConnecting = session.isMitmSession
-                    session.state = if (session.clientFinPending) TcpState.CLIENT_FIN else TcpState.ESTABLISHED
+                    session.state = if (session.ep.clientFinReceived) TcpState.CLIENT_FIN else TcpState.ESTABLISHED
                     if (!wasMitmConnecting) {
                         // Send SYN+ACK to client for newly connected direct upstream sessions
-                        val synAck = PacketParser.buildTcpPacket(
-                            ipVersion = session.key.ipVersion,
-                            srcIp = session.key.dstIp,
-                            dstIp = session.key.srcIp,
-                            srcPort = session.key.dstPort,
-                            dstPort = session.key.srcPort,
-                            seq = session.serverSeq,
-                            ack = session.clientNextSeq,
-                            flags = PacketParser.TCP_SYN or PacketParser.TCP_ACK,
-                            window = 65535,
-                            mssOption = if (session.key.ipVersion == 4) 1440 else 1420
-                        )
-                        session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-                        session.lastAckedByClient = session.serverSeq
-                        enqueueTunWrite(synAck)
+                        enqueueTunWrite(session.ep.synAck())
                     }
 
                     var ops = SelectionKey.OP_READ
@@ -839,9 +777,7 @@ class TunSessionEngine(
                 while (session.outboundQueue.isNotEmpty()) {
                     val buf = session.outboundQueue.first()
                     val written = session.channel.write(buf)
-                    if (written > 0) {
-                        session.queuedBytes = (session.queuedBytes - written).coerceAtLeast(0)
-                    }
+                    if (written > 0) session.ep.onUpstreamWritten(written)
                     if (buf.hasRemaining()) {
                         break
                     }
@@ -852,16 +788,13 @@ class TunSessionEngine(
                     sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
                     // Upload fully flushed: now it is safe to half-close / finish the session.
                     maybeShutdownUpstreamOutput(session)
-                    if (session.clientFinPending && session.state == TcpState.SERVER_FIN) {
+                    if (session.ep.clientFinReceived && session.state == TcpState.SERVER_FIN) {
                         closeTcpSession(session, tcpSessions, sendRst = false)
                         return
                     }
                 }
                 // Re-open the client's send window once the backlog has drained.
-                if (session.windowClosedHint && advertisedWindow(session) >= MAX_RECV_WINDOW / 2) {
-                    session.windowClosedHint = false
-                    sendTcpAck(session)
-                }
+                if (session.ep.needsWindowUpdate()) sendTcpAck(session)
             }
 
             if (sk.isValid && sk.isReadable) {
@@ -871,29 +804,16 @@ class TunSessionEngine(
                     pauseRead(session, sk)
                     return
                 }
-                val maxChunk = if (session.key.ipVersion == 4) 1440 else 1420
                 // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
                 // cutting selector wakeups and syscalls by an order of magnitude on downloads.
-                val room = session.clientWindow.toLong() - inFlightToClient(session)
+                val room = session.ep.sendRoom()
                 val want = minOf(readBuf.capacity().toLong(), room).toInt().coerceAtLeast(1)
                 readBuf.clear()
                 readBuf.limit(want)
                 val read = session.channel.read(readBuf)
                 if (read == -1) {
                     // Server closed connection
-                    val finPkt = PacketParser.buildTcpPacket(
-                        ipVersion = session.key.ipVersion,
-                        srcIp = session.key.dstIp,
-                        dstIp = session.key.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seq = session.serverSeq,
-                        ack = session.clientNextSeq,
-                        flags = PacketParser.TCP_FIN or PacketParser.TCP_ACK,
-                        window = advertisedWindow(session)
-                    )
-                    session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
-                    enqueueTunWrite(finPkt)
+                    enqueueTunWrite(session.ep.fin())
 
                     if (session.state == TcpState.CLIENT_FIN) {
                         closeTcpSession(session, tcpSessions, sendRst = false)
@@ -907,26 +827,8 @@ class TunSessionEngine(
                     bytesForwarded.addAndGet(read.toLong())
                     allowedPackets.incrementAndGet()
 
-                    var offset = 0
-                    while (offset < payload.size) {
-                        val segLen = minOf(maxChunk, payload.size - offset)
-                        val dataPkt = PacketParser.buildTcpPacket(
-                            ipVersion = session.key.ipVersion,
-                            srcIp = session.key.dstIp,
-                            dstIp = session.key.srcIp,
-                            srcPort = session.key.dstPort,
-                            dstPort = session.key.srcPort,
-                            seq = session.serverSeq,
-                            ack = session.clientNextSeq,
-                            flags = PacketParser.TCP_PSH or PacketParser.TCP_ACK,
-                            window = advertisedWindow(session),
-                            payload = payload,
-                            payloadOffset = offset,
-                            payloadLength = segLen
-                        )
-                        session.serverSeq = (session.serverSeq + segLen.toLong()) and 0xFFFFFFFFL
-                        enqueueTunWrite(dataPkt)
-                        offset += segLen
+                    for (segment in session.ep.dataSegments(payload, 0, payload.size)) {
+                        enqueueTunWrite(segment)
                     }
                     session.bytesSentFromServer += read.toLong()
 
@@ -1142,39 +1044,11 @@ class TunSessionEngine(
     }
 
     private fun sendTcpAck(session: TcpSession) {
-        val window = advertisedWindow(session)
-        if (window < MAX_RECV_WINDOW / 2) session.windowClosedHint = true
-        val ackPkt = PacketParser.buildTcpPacket(
-            ipVersion = session.key.ipVersion,
-            srcIp = session.key.dstIp,
-            dstIp = session.key.srcIp,
-            srcPort = session.key.dstPort,
-            dstPort = session.key.srcPort,
-            seq = session.serverSeq,
-            ack = session.clientNextSeq,
-            flags = PacketParser.TCP_ACK,
-            window = window
-        )
-        enqueueTunWrite(ackPkt)
+        enqueueTunWrite(session.ep.ack())
     }
 
     private fun sendTcpReset(pkt: PacketParser.ParsedPacket) {
-        val ackNum = if ((pkt.tcpFlags and PacketParser.TCP_SYN) != 0) {
-            (pkt.tcpSeq + 1L) and 0xFFFFFFFFL
-        } else {
-            (pkt.tcpSeq + pkt.payloadLength) and 0xFFFFFFFFL
-        }
-        val rstPkt = PacketParser.buildTcpPacket(
-            ipVersion = pkt.ipVersion,
-            srcIp = pkt.dstIp,
-            dstIp = pkt.srcIp,
-            srcPort = pkt.dstPort,
-            dstPort = pkt.srcPort,
-            seq = if ((pkt.tcpFlags and PacketParser.TCP_ACK) != 0) pkt.tcpAck else 0L,
-            ack = ackNum,
-            flags = PacketParser.TCP_RST or PacketParser.TCP_ACK
-        )
-        enqueueTunWrite(rstPkt)
+        enqueueTunWrite(TcpClientEndpoint.resetFor(pkt))
     }
 
     private fun closeTcpSession(
@@ -1182,19 +1056,7 @@ class TunSessionEngine(
         tcpSessions: HashMap<SessionKey, TcpSession>,
         sendRst: Boolean
     ) {
-        if (sendRst) {
-            val rstPkt = PacketParser.buildTcpPacket(
-                ipVersion = session.key.ipVersion,
-                srcIp = session.key.dstIp,
-                dstIp = session.key.srcIp,
-                srcPort = session.key.dstPort,
-                dstPort = session.key.srcPort,
-                seq = session.serverSeq,
-                ack = session.clientNextSeq,
-                flags = PacketParser.TCP_RST or PacketParser.TCP_ACK
-            )
-            enqueueTunWrite(rstPkt)
-        }
+        if (sendRst) enqueueTunWrite(session.ep.rst())
         session.selectionKey?.cancel()
         runCatching { session.channel.close() }
         tcpSessions.remove(session.key)
@@ -1333,35 +1195,7 @@ class TunSessionEngine(
         }
     }
 
-    private fun isIncompleteTlsOrHttpHeader(bytes: ByteArray): Boolean {
-        if (bytes.size >= 8192) return false
-        // Fragmented TLS ClientHello (e.g., Post-Quantum ML-KEM ClientHello > 1440 bytes)
-        if (bytes.size >= 6 &&
-            (bytes[0].toInt() and 0xFF) == 0x16 &&
-            (bytes[1].toInt() and 0xFF) == 0x03 &&
-            (bytes[5].toInt() and 0xFF) == 0x01
-        ) {
-            val recordLen = ((bytes[3].toInt() and 0xFF) shl 8) or (bytes[4].toInt() and 0xFF)
-            return bytes.size < 5 + recordLen
-        }
-        // Fragmented HTTP request headers
-        if (bytes.size < 2048) {
-            val head = String(bytes, 0, minOf(bytes.size, 8), Charsets.US_ASCII)
-            if (head.startsWith("GET ") || head.startsWith("POST ") ||
-                head.startsWith("HEAD ") || head.startsWith("PUT ") ||
-                head.startsWith("CONNECT ") || head.startsWith("OPTIONS ")
-            ) {
-                val text = String(bytes, Charsets.US_ASCII)
-                return !text.contains("\r\n\r\n") && !text.contains("\n\n")
-            }
-        }
-        return false
-    }
-
     private companion object {
-        // No TCP window scaling is negotiated with the local client, so 16 bits is the hard cap.
-        const val MAX_RECV_WINDOW = 65535
-
         // Each session holds a socket FD; cap them so a flood of connections cannot exhaust the process FD limit.
         const val MAX_TCP_SESSIONS = 512
         const val MAX_UDP_SESSIONS = 192
