@@ -4,9 +4,7 @@ import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import com.example.data.db.ConnectionLogEntity
 import com.example.data.model.AppRuleAction
-import com.example.data.model.LogGroupingMode
 import com.example.data.model.VpnStats
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
@@ -31,7 +29,6 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
-import java.util.Collections
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -75,7 +72,6 @@ class TunSessionEngine(
     // ConcurrentLinkedQueue.size() is O(n); keep explicit counters for the hot paths.
     private val tunWriteQueueSize = AtomicInteger(0)
     private val pendingInboundPackets = AtomicInteger(0)
-    private val logBuffer = ConcurrentLinkedQueue<ConnectionLogEntity>()
 
     private val selectorRef = AtomicReference<Selector?>(null)
     private var readerThread: Thread? = null
@@ -86,22 +82,10 @@ class TunSessionEngine(
     private val tunOutput = FileOutputStream(tunFd.fileDescriptor)
 
     // Bounded LRU IP -> domain cache populated by DNS responses
-    private val ipToDomainCache: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(512, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-                return size > 2048
-            }
-        }
-    )
+    private val ipToDomainCache = DnsCache()
 
-    // Deduplicate log entries within a 5s window to keep DB lean & battery friendly
-    private val recentLogKeys: MutableMap<String, Long> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, Long>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
-                return size > 512
-            }
-        }
-    )
+    private val connectionLogger = ConnectionLogger(settings = { repository.ruleEvaluator.getCurrentSettings() })
+    private val uidCache = UidCache(clock = { android.os.SystemClock.elapsedRealtime() })
 
     private sealed interface EngineCommand {
         data class HandlePacket(val packet: PacketParser.ParsedPacket, val rawData: ByteArray, val rawLen: Int) : EngineCommand
@@ -1017,30 +1001,19 @@ class TunSessionEngine(
         }
     }
 
-    // getConnectionOwnerUid is a binder call. Cache by full 4-tuple (selector thread only) with a short TTL.
-    private class UidCacheEntry(val uid: Int, val atMs: Long)
-    private val uidCache = HashMap<SessionKey, UidCacheEntry>()
-
+    // getConnectionOwnerUid is a binder call; results are cached briefly per 5-tuple.
     private fun resolveUid(protocol: Int, pkt: PacketParser.ParsedPacket): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         val key = SessionKey(pkt.ipVersion, protocol, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)
-        val now = android.os.SystemClock.elapsedRealtime()
-        uidCache[key]?.let { if (now - it.atMs < UID_CACHE_TTL_MS) return it.uid }
-        val uid = runCatching {
-            connectivityManager.getConnectionOwnerUid(
-                protocol,
-                InetSocketAddress(pkt.srcAddress, pkt.srcPort),
-                InetSocketAddress(pkt.dstAddress, pkt.dstPort)
-            )
-        }.getOrDefault(-1)
-        if (uid >= 0) { // never cache failures
-            if (uidCache.size >= UID_CACHE_MAX) {
-                uidCache.entries.removeAll { now - it.value.atMs >= UID_CACHE_TTL_MS }
-                if (uidCache.size >= UID_CACHE_MAX) uidCache.clear()
-            }
-            uidCache[key] = UidCacheEntry(uid, now)
+        return uidCache.getOrResolve(key) {
+            runCatching {
+                connectivityManager.getConnectionOwnerUid(
+                    protocol,
+                    InetSocketAddress(pkt.srcAddress, pkt.srcPort),
+                    InetSocketAddress(pkt.dstAddress, pkt.dstPort)
+                )
+            }.getOrDefault(-1)
         }
-        return uid
     }
 
     private fun sendTcpAck(session: TcpSession) {
@@ -1150,57 +1123,14 @@ class TunSessionEngine(
         allowed: Boolean,
         reason: String,
         netCtx: com.example.data.model.NetworkContext
-    ) {
-        val settings = repository.ruleEvaluator.getCurrentSettings()
-        if (!settings.loggingEnabled) return
-        val now = System.currentTimeMillis()
-        if (settings.logGroupingMode != LogGroupingMode.NONE) {
-            val dedupKey = "${packageName ?: uid}|${domain ?: dstIp}|$dstPort|$allowed"
-            val prev = recentLogKeys[dedupKey]
-            if (prev != null && now - prev < 5_000L) return
-            recentLogKeys[dedupKey] = now
-        }
+    ) = connectionLogger.record(uid, packageName, appLabel, dstIp, dstPort, protocol, domain, allowed, reason, netCtx)
 
-        logBuffer.offer(
-            ConnectionLogEntity(
-                timestamp = now,
-                uid = uid,
-                packageName = packageName ?: "uid:$uid",
-                appLabel = appLabel,
-                destinationIp = dstIp,
-                destinationPort = dstPort,
-                protocol = protocol,
-                domain = domain,
-                allowed = allowed,
-                reason = reason,
-                transport = netCtx.transport,
-                provider = netCtx.provider
-            )
-        )
-    }
-
-    private suspend fun flushLogs() {
-        // Drain the whole backlog (bounded per call) instead of 64 entries per tick, which let the
-        // buffer grow without limit under heavy traffic.
-        var drained = 0
-        while (drained < 1024) {
-            val batch = ArrayList<ConnectionLogEntity>(128)
-            while (batch.size < 128) {
-                val item = logBuffer.poll() ?: break
-                batch.add(item)
-            }
-            if (batch.isEmpty()) return
-            repository.insertLogs(batch)
-            drained += batch.size
-        }
-    }
+    private suspend fun flushLogs() = connectionLogger.flush { repository.insertLogs(it) }
 
     private companion object {
         // Each session holds a socket FD; cap them so a flood of connections cannot exhaust the process FD limit.
         const val MAX_TCP_SESSIONS = 512
         const val MAX_UDP_SESSIONS = 192
         const val MAX_PENDING_INBOUND = 4096
-        const val UID_CACHE_TTL_MS = 10_000L
-        const val UID_CACHE_MAX = 256
     }
 }
