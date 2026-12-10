@@ -1,7 +1,6 @@
 package com.example.data.repository
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import com.example.data.backup.FirewallBackupCodec
@@ -28,9 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -56,12 +53,8 @@ class FirewallRepository(
     private val packageManager: PackageManager = context.packageManager
     private val signatureMutex = Mutex()
 
-    private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
-    val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
-
-    private val uidLabelCache = ConcurrentHashMap<Int, String>()
-    private val uidPackagesCache = ConcurrentHashMap<Int, List<String>>()
-    private val iconCache = ConcurrentHashMap<String, Drawable>()
+    private val inventory = AppInventory(context)
+    val installedApps: StateFlow<List<InstalledAppInfo>> = inventory.apps
     private val latestAppRulesMap = ConcurrentHashMap<String, AppRuleEntity>()
     private val recordedSignaturesMap = ConcurrentHashMap<String, AppSignatureEntity>()
 
@@ -72,6 +65,7 @@ class FirewallRepository(
     val settingsFlow: Flow<FirewallSettings> = settingsRepository.settingsFlow
 
     init {
+        inventory.onNewUidPackages = ::guardNewUidPackages
         repoScope.launch {
             dao.observeAllAppRules().collect { list ->
                 // Update in place (no clear()) so readers never observe an empty map mid-refresh.
@@ -92,7 +86,7 @@ class FirewallRepository(
                 settingsRepository.settingsFlow,
                 dao.observeAllAppRules(),
                 dao.observeAllDomainRules(),
-                _installedApps
+                inventory.apps
             ) { settings, appRules, domainRules, apps ->
                 val systemPkgs = apps.asSequence()
                     .filter { it.isSystemApp }
@@ -115,52 +109,8 @@ class FirewallRepository(
      * package was already reconciled individually, so a full signature sweep is wasted work.
      */
     suspend fun refreshInstalledApps(reconcileSignatures: Boolean = true): Unit = withContext(Dispatchers.IO) {
-        val flags = PackageManager.GET_META_DATA
-        val packages = packageManager.getInstalledPackages(flags)
-        val ownPkg = context.packageName
-        val result = ArrayList<InstalledAppInfo>(packages.size + 4)
-
-        val specialSystemEntries = listOf(
-            InstalledAppInfo("uid:1000", 1000, "מערכת אנדרואיד (UID 1000)", isSystemApp = true),
-            InstalledAppInfo("uid:0", 0, "ליבה ו-Root (UID 0)", isSystemApp = true),
-            InstalledAppInfo("uid:1051", 1051, "שירות DNS מערכתי (Netd)", isSystemApp = true)
-        )
-        result.addAll(specialSystemEntries)
-        specialSystemEntries.forEach {
-            uidLabelCache[it.uid] = it.label
-            uidPackagesCache[it.uid] = listOf(it.packageName)
-        }
-
-        val seenPackages = HashSet<String>(packages.size)
-        for (pkgInfo in packages) {
-            val appInfo = pkgInfo.applicationInfo ?: continue
-            if (pkgInfo.packageName == ownPkg) continue
-            if (appInfo.uid == 1000) continue
-            if (!seenPackages.add(pkgInfo.packageName)) continue
-
-            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
-                (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
-            val label = runCatching { appInfo.loadLabel(packageManager).toString() }
-                .getOrDefault(pkgInfo.packageName)
-            result.add(
-                InstalledAppInfo(
-                    packageName = pkgInfo.packageName,
-                    uid = appInfo.uid,
-                    label = label,
-                    isSystemApp = isSystem
-                )
-            )
-            uidLabelCache[appInfo.uid] = label
-            uidPackagesCache[appInfo.uid] = listOf(pkgInfo.packageName)
-        }
-
-        result.sortWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
-        _installedApps.value = result
-
-        // Verify or record configured app signatures whenever app inventory refreshes
-        if (reconcileSignatures) {
-            reconcileAllConfiguredAppSignatures(recordMissing = true)
-        }
+        inventory.reload()
+        if (reconcileSignatures) reconcileAllConfiguredAppSignatures(recordMissing = true)
     }
 
     private var scheduledRefreshJob: Job? = null
@@ -177,85 +127,31 @@ class FirewallRepository(
         }
     }
 
-    fun getAppIcon(packageName: String): Drawable? {
-        if (packageName.startsWith("uid:")) return null
-        iconCache[packageName]?.let { return it }
-        return runCatching {
-            packageManager.getApplicationIcon(packageName).also {
-                iconCache[packageName] = it
-            }
-        }.getOrNull()
-    }
+    fun getAppIcon(packageName: String): Drawable? = inventory.icon(packageName)
 
-    fun resolvePackageForUid(uid: Int): String? {
-        if (uid < 0) return null
-        if (uid == 0) return "uid:0"
-        if (uid == 1000) return "uid:1000"
-        if (uid == 1051) return "uid:1051"
-        if (uid == android.os.Process.myUid()) return context.packageName
-        uidPackagesCache[uid]?.firstOrNull()?.let { return it }
-        val pkgs = runCatching { packageManager.getPackagesForUid(uid)?.toList() }.getOrNull().orEmpty()
-        if (pkgs.isNotEmpty()) {
-            // Fast synchronous zero-race guard if a reinstalled app sends a packet before broadcast finishes
-            if (ruleEvaluator.getCurrentSettings().advancedSignatureProtection) {
-                for (candidate in pkgs) {
-                    val recorded = recordedSignaturesMap[candidate] ?: continue
-                    val current = AppSignatureVerifier.readPackageSignatureInfo(packageManager, candidate)
-                    if (current != null && !AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, current)) {
-                        // This runs on the packet-processing thread: never block it on the DB.
-                        // Block the package instantly (in memory) and reconcile in the background.
-                        ruleEvaluator.quarantinePackage(candidate)
-                        repoScope.launch {
-                            try {
-                                reconcilePackageSignature(candidate, recordMissing = false)
-                            } finally {
-                                ruleEvaluator.releaseQuarantine(candidate)
-                            }
-                        }
-                    }
+    fun resolvePackageForUid(uid: Int): String? = inventory.packageForUid(uid)
+
+    fun resolveLabelForUid(uid: Int, packageName: String?): String = inventory.labelForUid(uid, packageName)
+
+    /**
+     * Zero-race guard: a reinstalled app may send packets before the package broadcast is handled.
+     * Runs on the packet thread, so it never blocks on the DB: quarantine in memory, reconcile in background.
+     */
+    private fun guardNewUidPackages(pkgs: List<String>) {
+        if (!ruleEvaluator.getCurrentSettings().advancedSignatureProtection) return
+        for (candidate in pkgs) {
+            val recorded = recordedSignaturesMap[candidate] ?: continue
+            val current = AppSignatureVerifier.readPackageSignatureInfo(packageManager, candidate) ?: continue
+            if (AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, current)) continue
+            ruleEvaluator.quarantinePackage(candidate)
+            repoScope.launch {
+                try {
+                    reconcilePackageSignature(candidate, recordMissing = false)
+                } finally {
+                    ruleEvaluator.releaseQuarantine(candidate)
                 }
             }
-            val pkg = pkgs.first()
-            uidPackagesCache[uid] = pkgs
-            ensureRuntimePackageKnown(pkg, uid)
-            return pkg
         }
-        val fallback = "uid:$uid"
-        uidPackagesCache[uid] = listOf(fallback)
-        ensureRuntimePackageKnown(fallback, uid)
-        return fallback
-    }
-
-    private fun ensureRuntimePackageKnown(packageName: String, uid: Int) {
-        if (packageName == context.packageName) return
-        val current = _installedApps.value
-        if (current.any { it.packageName == packageName }) return
-        val isSystem = packageName.startsWith("uid:") || uid < 10000
-        val label = if (packageName.startsWith("uid:")) {
-            "רכיב מערכת ($packageName)"
-        } else {
-            runCatching {
-                packageManager.getApplicationInfo(packageName, 0).loadLabel(packageManager).toString()
-            }.getOrDefault(packageName)
-        }
-        uidLabelCache[uid] = label
-        _installedApps.value = (current + InstalledAppInfo(packageName, uid, label, isSystem))
-            .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
-    }
-
-    fun resolveLabelForUid(uid: Int, packageName: String?): String {
-        if (uid == 0) return "ליבה ו-Root (UID 0)"
-        if (uid == 1000) return "מערכת אנדרואיד (UID 1000)"
-        if (uid == 1051) return "שירות DNS מערכתי (Netd)"
-        uidLabelCache[uid]?.let { return it }
-        val pkg = packageName ?: resolvePackageForUid(uid) ?: return "UID $uid"
-        if (pkg.startsWith("uid:")) return "רכיב מערכת ($pkg)"
-        val label = runCatching {
-            val info = packageManager.getApplicationInfo(pkg, 0)
-            info.loadLabel(packageManager).toString()
-        }.getOrDefault(pkg)
-        uidLabelCache[uid] = label
-        return label
     }
 
     suspend fun setAdvancedSignatureProtection(enabled: Boolean) = withContext(Dispatchers.IO) {
@@ -370,10 +266,7 @@ class FirewallRepository(
         // Immediately update RuleEvaluator snapshot without waiting for Flow debounce
         val freshAppRules = dao.getAllAppRulesSync()
         val freshDomainRules = dao.getAllDomainRulesSync()
-        val systemPkgs = _installedApps.value.asSequence()
-            .filter { it.isSystemApp }
-            .map { it.packageName }
-            .toSet()
+        val systemPkgs = inventory.systemPackages()
         ruleEvaluator.updateSnapshot(settings, freshAppRules, freshDomainRules, systemPkgs)
 
         // Write audit event into connection_logs so the user has clear visibility
@@ -428,19 +321,7 @@ class FirewallRepository(
         }
     }
 
-    private fun clearRuntimeCachesForPackage(packageName: String) {
-        iconCache.remove(packageName)
-        val uidsToClear = ArrayList<Int>()
-        for ((uid, pkgs) in uidPackagesCache) {
-            if (packageName in pkgs) {
-                uidsToClear.add(uid)
-            }
-        }
-        for (uid in uidsToClear) {
-            uidPackagesCache.remove(uid)
-            uidLabelCache.remove(uid)
-        }
-    }
+    private fun clearRuntimeCachesForPackage(packageName: String) = inventory.forget(packageName)
 
     suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
         withContext(Dispatchers.IO) {
@@ -491,7 +372,7 @@ class FirewallRepository(
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) = withContext(Dispatchers.IO) {
         val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
         settingsRepository.setDefaultSystemAppAction(safe)
-        val systemApps = _installedApps.value.filter { it.isSystemApp }
+        val systemApps = inventory.apps.value.filter { it.isSystemApp }
         for (app in systemApps) {
             val current = getOrCreateRule(app.packageName)
             dao.upsertAppRule(
@@ -507,7 +388,7 @@ class FirewallRepository(
     suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) = withContext(Dispatchers.IO) {
         val safe = if (defaultAction == AppRuleAction.INHERIT) AppRuleAction.BLOCK else defaultAction
         settingsRepository.setDefaultSystemAppAction(safe)
-        val systemApps = _installedApps.value.filter { it.isSystemApp }
+        val systemApps = inventory.apps.value.filter { it.isSystemApp }
         for (app in systemApps) {
             dao.deleteAppRule(app.packageName)
             cleanupSignatureIfNoRulesLeft(app.packageName)
@@ -517,8 +398,7 @@ class FirewallRepository(
     private fun getOrCreateRule(packageName: String): AppRuleEntity {
         val existing = latestAppRulesMap[packageName]
         if (existing != null) return existing
-        val isSystem = _installedApps.value.firstOrNull { it.packageName == packageName }?.isSystemApp == true ||
-            packageName.startsWith("uid:")
+        val isSystem = inventory.isSystem(packageName)
         val settings = ruleEvaluator.getCurrentSettings()
         return AppRuleEntity(
             packageName = packageName,
