@@ -64,13 +64,12 @@ class SupportClassesTest {
     @Test
     fun `logger flush respects batch size and total limit`() {
         val l = logger(FirewallSettings(loggingEnabled = true, logGroupingMode = LogGroupingMode.NONE)) { 1L }
-        repeat(300) { l.log() }
+        repeat(400) { l.log() }
         val batches = ArrayList<Int>()
         runBlocking { l.flush(maxEntries = 256, batchSize = 100) { batches.add(it.size) } }
         assertEquals(listOf(100, 100, 100), batches) // stops once the limit is reached
         assertTrue(l.hasPending())
-        val rest = l.drain()
-        assertEquals(0, rest.size.coerceAtLeast(0) - rest.size) // sanity: drain works
+        assertEquals(100, l.drain().size)
     }
 
     // ---- DnsCache -------------------------------------------------------------------------
