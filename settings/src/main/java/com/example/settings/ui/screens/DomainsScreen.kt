@@ -281,6 +281,14 @@ fun DomainsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.tertiary
                     )
+                    Text(
+                        text = "שים לב: כדי לאכוף כלל נתיב הדומיין מפוענח בכל פורט. אם לא ניתן לפענח " +
+                            "(אפליקציה שדוחה את התעודה, תעודה לא מותקנת או פרוטוקול שאינו HTTP/HTTPS) " +
+                            "ייחסם כל הדומיין, כולל כתובות אחרות שלו.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("path_rule_block_warning")
+                    )
                 }
             }
 

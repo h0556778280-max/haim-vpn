@@ -55,6 +55,11 @@ object PacketParser {
         val effectiveLen = minOf(length, totalLen)
         if (effectiveLen < ihl) return null
 
+        // Drop IPv4 fragments: non-first fragments carry no transport header (ports would be garbage),
+        // and the first fragment is incomplete. Our own packets set DF, so legitimate traffic is unaffected.
+        val fragmentBits = ((data[6].toInt() and 0x3F) shl 8) or (data[7].toInt() and 0xFF)
+        if (fragmentBits != 0) return null
+
         val protocol = data[9].toInt() and 0xFF
         val srcIp = data.copyOfRange(12, 16)
         val dstIp = data.copyOfRange(16, 20)

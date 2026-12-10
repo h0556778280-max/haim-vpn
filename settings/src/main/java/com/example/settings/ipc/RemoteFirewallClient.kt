@@ -258,8 +258,8 @@ class RemoteFirewallClient(private val context: Context) {
     }
 
     private fun fetchApps() {
-        runQuery(FirewallIpcContract.URI_APPS) { c ->
-            val list = ArrayList<InstalledAppInfo>(c.count)
+        val list = ArrayList<InstalledAppInfo>()
+        val complete = runPagedQuery(FirewallIpcContract.URI_APPS) { c ->
             val idxPkg = c.getColumnIndexOrThrow("package_name")
             val idxUid = c.getColumnIndexOrThrow("uid")
             val idxLbl = c.getColumnIndexOrThrow("label")
@@ -274,13 +274,13 @@ class RemoteFirewallClient(private val context: Context) {
                     )
                 )
             }
-            _installedApps.value = list
         }
+        if (complete) _installedApps.value = list
     }
 
     private fun fetchAppRules() {
-        runQuery(FirewallIpcContract.URI_APP_RULES) { c ->
-            val list = ArrayList<AppRuleEntity>(c.count)
+        val list = ArrayList<AppRuleEntity>()
+        val complete = runPagedQuery(FirewallIpcContract.URI_APP_RULES) { c ->
             val idxPkg = c.getColumnIndexOrThrow("package_name")
             val idxDef = c.getColumnIndexOrThrow("default_action")
             val idxWifi = c.getColumnIndexOrThrow("wifi_action")
@@ -303,13 +303,13 @@ class RemoteFirewallClient(private val context: Context) {
                     )
                 )
             }
-            _appRules.value = list
         }
+        if (complete) _appRules.value = list
     }
 
     private fun fetchDomainRules() {
-        runQuery(FirewallIpcContract.URI_DOMAIN_RULES) { c ->
-            val list = ArrayList<DomainRuleEntity>(c.count)
+        val list = ArrayList<DomainRuleEntity>()
+        val complete = runPagedQuery(FirewallIpcContract.URI_DOMAIN_RULES) { c ->
             val idxId = c.getColumnIndexOrThrow("id")
             val idxPat = c.getColumnIndexOrThrow("pattern")
             val idxType = c.getColumnIndexOrThrow("list_type")
@@ -333,8 +333,8 @@ class RemoteFirewallClient(private val context: Context) {
                     )
                 )
             }
-            _domainRules.value = list
         }
+        if (complete) _domainRules.value = list
     }
 
     private fun fetchLogs() {
@@ -377,8 +377,8 @@ class RemoteFirewallClient(private val context: Context) {
     }
 
     private fun fetchSignatures() {
-        runQuery(FirewallIpcContract.URI_SIGNATURES) { c ->
-            val list = ArrayList<AppSignatureInfo>(c.count)
+        val list = ArrayList<AppSignatureInfo>()
+        val complete = runPagedQuery(FirewallIpcContract.URI_SIGNATURES) { c ->
             val idxPkg = c.getColumnIndexOrThrow("package_name")
             val idxSha = c.getColumnIndexOrThrow("signature_sha256")
             val idxRec = c.getColumnIndexOrThrow("recorded_at")
@@ -391,8 +391,34 @@ class RemoteFirewallClient(private val context: Context) {
                     )
                 )
             }
-            _appSignatures.value = list
         }
+        if (complete) _appSignatures.value = list
+    }
+
+    /**
+     * Reads a large table in pages (offset/limit query params) so a single Cursor never exceeds the
+     * binder/CursorWindow size limit. Returns true only if every page was read successfully.
+     */
+    private fun runPagedQuery(uri: Uri, pageSize: Int = 300, onPage: (Cursor) -> Unit): Boolean {
+        var offset = 0
+        repeat(1000) {
+            val pageUri = uri.buildUpon()
+                .appendQueryParameter("offset", offset.toString())
+                .appendQueryParameter("limit", pageSize.toString())
+                .build()
+            var count = -1
+            withUnstableClient { client ->
+                client.query(pageUri, null, null, null, null)?.use { c ->
+                    count = c.count
+                    onPage(c)
+                }
+            }
+            if (count < 0) return false
+            // Fewer rows than requested = last page; more rows = provider without paging support returned everything.
+            if (count != pageSize) return true
+            offset += pageSize
+        }
+        return false
     }
 
     private inline fun runQuery(uri: Uri, crossinline block: (Cursor) -> Unit) {

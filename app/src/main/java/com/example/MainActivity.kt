@@ -180,7 +180,7 @@ private fun VpnActivatorScreen() {
     LaunchedEffect(Unit) {
         while (isActive) {
             vpnStatus = fetchVpnUiStatus(context)
-            delay(1500L)
+            delay(5000L)
         }
     }
 

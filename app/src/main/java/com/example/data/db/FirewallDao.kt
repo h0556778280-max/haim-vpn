@@ -69,6 +69,9 @@ interface FirewallDao {
     @Query("SELECT * FROM app_signatures ORDER BY packageName ASC")
     fun getAllAppSignaturesSync(): List<AppSignatureEntity>
 
+    @Query("SELECT COUNT(*) FROM app_signatures")
+    fun countAppSignaturesSync(): Int
+
     @Query("SELECT * FROM app_signatures WHERE packageName = :packageName LIMIT 1")
     suspend fun getAppSignatureSync(packageName: String): AppSignatureEntity?
 

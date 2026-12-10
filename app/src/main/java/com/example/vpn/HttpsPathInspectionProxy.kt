@@ -127,6 +127,7 @@ class HttpsPathInspectionProxy(
     private fun handleMitmSession(clientSock: Socket, target: MitmTarget) {
         var clientSsl: SSLSocket? = null
         var upstreamSsl: SSLSocket? = null
+        var rawUpstream: Socket? = null
         try {
             clientSock.tcpNoDelay = true
             clientSock.soTimeout = 30_000
@@ -164,13 +165,14 @@ class HttpsPathInspectionProxy(
                 return
             }
 
-            val rawUpstream = Socket()
-            vpnService.protect(rawUpstream)
-            rawUpstream.tcpNoDelay = true
-            rawUpstream.connect(InetSocketAddress(target.dstAddress, target.dstPort), 12_000)
+            val rawSocket = Socket()
+            rawUpstream = rawSocket
+            if (!vpnService.protect(rawSocket)) throw java.io.IOException("protect() failed")
+            rawSocket.tcpNoDelay = true
+            rawSocket.connect(InetSocketAddress(target.dstAddress, target.dstPort), 12_000)
 
             upstreamSsl = (caManager.upstreamSslSocketFactory.createSocket(
-                rawUpstream,
+                rawSocket,
                 target.sniHost,
                 target.dstPort,
                 true
@@ -178,6 +180,7 @@ class HttpsPathInspectionProxy(
                 soTimeout = 30_000
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     val params = sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
                     params.serverNames = listOf(SNIHostName(target.sniHost))
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         params.applicationProtocols = arrayOf("http/1.1")
@@ -301,7 +304,19 @@ class HttpsPathInspectionProxy(
         } finally {
             runCatching { clientSsl?.close() }
             runCatching { upstreamSsl?.close() }
+            runCatching { rawUpstream?.close() }
             runCatching { clientSock.close() }
+        }
+    }
+
+    private fun escapeHtml(text: String): String = buildString(text.length) {
+        for (c in text) when (c) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(c)
         }
     }
 
@@ -310,7 +325,7 @@ class HttpsPathInspectionProxy(
             <!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>נחסם</title></head>
             <body style="font-family:sans-serif;text-align:center;padding:32px;background:#101418;color:#f1f5f9;">
             <h2>הכתובת נחסמה על ידי חומת הרשת</h2>
-            <p dir="ltr" style="color:#f87171;">$blockedUrl</p>
+            <p dir="ltr" style="color:#f87171;">${escapeHtml(blockedUrl)}</p>
             </body></html>
         """.trimIndent().toByteArray(Charsets.UTF_8)
         val headers = (

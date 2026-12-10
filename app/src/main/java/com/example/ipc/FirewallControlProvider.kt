@@ -48,7 +48,7 @@ class FirewallControlProvider : ContentProvider() {
                 launch {
                     FirewallVpnService.vpnStats.collect {
                         resolver.notifyChange(FirewallIpcContract.URI_STATUS, null)
-                        delay(250L)
+                        delay(1000L)
                     }
                 }
                 launch {
@@ -146,14 +146,14 @@ class FirewallControlProvider : ContentProvider() {
                         set.domainMatchMode.name,
                         set.logGroupingMode.name,
                         if (set.advancedSignatureProtection) 1 else 0,
-                        c.repository.getAllAppSignaturesSync().size
+                        c.repository.countAppSignaturesSync()
                     )
                 )
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             CODE_APPS -> {
-                val apps = c.repository.installedApps.value
+                val apps = c.repository.installedApps.value.page(uri)
                 val cursor = MatrixCursor(APPS_COLUMNS, apps.size)
                 apps.forEach { info ->
                     cursor.addRow(
@@ -165,11 +165,11 @@ class FirewallControlProvider : ContentProvider() {
                         )
                     )
                 }
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             CODE_APP_RULES -> {
-                val rules = c.repository.getAllAppRulesSync()
+                val rules = c.repository.getAllAppRulesSync().page(uri)
                 val cursor = MatrixCursor(APP_RULES_COLUMNS, rules.size)
                 rules.forEach { r ->
                     cursor.addRow(
@@ -185,11 +185,11 @@ class FirewallControlProvider : ContentProvider() {
                         )
                     )
                 }
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             CODE_DOMAIN_RULES -> {
-                val rules = c.repository.getAllDomainRulesSync()
+                val rules = c.repository.getAllDomainRulesSync().page(uri)
                 val cursor = MatrixCursor(DOMAIN_RULES_COLUMNS, rules.size)
                 rules.forEach { d ->
                     cursor.addRow(
@@ -207,7 +207,7 @@ class FirewallControlProvider : ContentProvider() {
                         )
                     )
                 }
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             CODE_LOGS -> {
@@ -232,11 +232,11 @@ class FirewallControlProvider : ContentProvider() {
                         )
                     )
                 }
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             CODE_SIGNATURES -> {
-                val sigs = c.repository.getAllAppSignaturesSync()
+                val sigs = c.repository.getAllAppSignaturesSync().page(uri)
                 val cursor = MatrixCursor(SIGNATURES_COLUMNS, sigs.size)
                 sigs.forEach { s ->
                     cursor.addRow(
@@ -247,11 +247,19 @@ class FirewallControlProvider : ContentProvider() {
                         )
                     )
                 }
-                cursor.setNotificationUri(context?.contentResolver, uri)
+                cursor.setNotificationUri(context?.contentResolver, uri.buildUpon().clearQuery().build())
                 cursor
             }
             else -> null
         }
+    }
+
+    /** Optional paging (offset/limit query params); without them the full list is returned (backward compatible). */
+    private fun <T> List<T>.page(uri: Uri): List<T> {
+        val offset = uri.getQueryParameter(FirewallIpcContract.QUERY_OFFSET)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val limit = uri.getQueryParameter(FirewallIpcContract.QUERY_LIMIT)?.toIntOrNull()?.coerceIn(1, 2000)
+        if (offset == 0 && limit == null) return this
+        return drop(offset).let { if (limit != null) it.take(limit) else it }
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
