@@ -6,9 +6,14 @@ import com.example.data.model.NetworkContext
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
 import com.example.domain.RuleEvaluator
-import java.io.ByteArrayOutputStream
-import java.io.EOFException
-import java.io.InputStream
+import com.example.vpn.Http1.BufferedHttpStream
+import com.example.vpn.Http1.copyExactBytes
+import com.example.vpn.Http1.copyUntilEof
+import com.example.vpn.Http1.forwardChunkedBody
+import com.example.vpn.Http1.forwardEntityBody
+import com.example.vpn.Http1.parseHttpRequestHead
+import com.example.vpn.Http1.parseHttpResponseHead
+import com.example.vpn.Http1.readHeaderBlock
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -200,7 +205,7 @@ class HttpsPathInspectionProxy(
                 val reqParsed = parseHttpRequestHead(reqHead.headerText, target.sniHost)
                 val netCtxNow = networkDetector.getCurrentContext()
 
-                val eval = repository.ruleEvaluator.evaluate(
+                var eval = repository.ruleEvaluator.evaluate(
                     packageName = target.packageName,
                     domain = reqParsed.host,
                     destinationPort = target.dstPort,
@@ -208,6 +213,19 @@ class HttpsPathInspectionProxy(
                     networkContext = netCtxNow,
                     path = reqParsed.path
                 )
+                // The upstream is the SNI host. A different Host header must not be a way around a rule on
+                // the host we are really talking to, so the SNI host has to pass as well.
+                if (eval.verdict != FlowVerdict.BLOCK && !reqParsed.host.equals(target.sniHost, ignoreCase = true)) {
+                    val sniEval = repository.ruleEvaluator.evaluate(
+                        packageName = target.packageName,
+                        domain = target.sniHost,
+                        destinationPort = target.dstPort,
+                        isTcpSynPhase = false,
+                        networkContext = netCtxNow,
+                        path = reqParsed.path
+                    )
+                    if (sniEval.verdict == FlowVerdict.BLOCK) eval = sniEval
+                }
 
                 val displayUrl = "${reqParsed.host}${RuleEvaluator.normalizeRequestPath(reqParsed.path)}"
                 if (eval.verdict == FlowVerdict.BLOCK) {
@@ -359,210 +377,5 @@ class HttpsPathInspectionProxy(
             upstreamOut.flush()
         }
         runCatching { t.join(500L) }
-    }
-
-    private data class HeaderBlock(val rawBytes: ByteArray, val headerText: String)
-
-    private data class ParsedRequestHead(
-        val method: String,
-        val path: String,
-        val host: String,
-        val contentLength: Long?,
-        val isChunked: Boolean,
-        val wantsClose: Boolean
-    )
-
-    private data class ParsedResponseHead(
-        val statusCode: Int,
-        val contentLength: Long?,
-        val isChunked: Boolean,
-        val wantsClose: Boolean
-    )
-
-    private class BufferedHttpStream(private val input: InputStream) {
-        private val buf = ByteArray(16384)
-        private var pos = 0
-        private var len = 0
-
-        fun readByte(): Int {
-            if (pos >= len) {
-                pos = 0
-                len = input.read(buf)
-                if (len <= 0) return -1
-            }
-            return buf[pos++].toInt() and 0xFF
-        }
-
-        fun read(dest: ByteArray, off: Int, maxLen: Int): Int {
-            if (pos < len) {
-                val avail = minOf(maxLen, len - pos)
-                System.arraycopy(buf, pos, dest, off, avail)
-                pos += avail
-                return avail
-            }
-            return input.read(dest, off, maxLen)
-        }
-    }
-
-    private fun readHeaderBlock(stream: BufferedHttpStream): HeaderBlock? {
-        val out = ByteArrayOutputStream(1024)
-        var state = 0 // track \r\n\r\n or \n\n
-        var lfState = 0
-        while (out.size() < 65536) {
-            val b = stream.readByte()
-            if (b < 0) {
-                return null
-            }
-            out.write(b)
-            when (b) {
-                '\r'.code -> state = if (state == 0 || state == 2) state + 1 else 1
-                '\n'.code -> {
-                    state = if (state == 1 || state == 3) state + 1 else 0
-                    lfState++
-                    if (state == 4 || lfState == 2) {
-                        val raw = out.toByteArray()
-                        return HeaderBlock(raw, String(raw, Charsets.ISO_8859_1))
-                    }
-                }
-                else -> {
-                    state = 0
-                    lfState = 0
-                }
-            }
-        }
-        return null
-    }
-
-    private fun parseHttpRequestHead(headerText: String, fallbackHost: String): ParsedRequestHead {
-        val lines = headerText.split('\n')
-        val firstLine = lines.firstOrNull()?.trim().orEmpty()
-        val parts = firstLine.split(' ')
-        val method = parts.getOrNull(0).orEmpty().ifEmpty { "GET" }
-        val rawTarget = parts.getOrNull(1).orEmpty().ifEmpty { "/" }
-        val path = if (rawTarget.startsWith("http://", ignoreCase = true) || rawTarget.startsWith("https://", ignoreCase = true)) {
-            val schemeEnd = rawTarget.indexOf("://") + 3
-            val slashIdx = rawTarget.indexOf('/', schemeEnd)
-            if (slashIdx >= 0) rawTarget.substring(slashIdx) else "/"
-        } else {
-            rawTarget
-        }
-
-        var host = fallbackHost
-        var contentLength: Long? = null
-        var isChunked = false
-        var wantsClose = false
-
-        for (i in 1 until lines.size) {
-            val line = lines[i].trim()
-            if (line.isEmpty()) break
-            val colon = line.indexOf(':')
-            if (colon <= 0) continue
-            val name = line.substring(0, colon).trim().lowercase()
-            val value = line.substring(colon + 1).trim()
-            when (name) {
-                "host" -> {
-                    val portIdx = value.indexOf(':')
-                    val h = (if (portIdx > 0) value.substring(0, portIdx) else value).lowercase()
-                    if (h.isNotEmpty()) host = h
-                }
-                "content-length" -> contentLength = value.toLongOrNull()?.coerceAtLeast(0L)
-                "transfer-encoding" -> if (value.contains("chunked", ignoreCase = true)) isChunked = true
-                "connection" -> if (value.contains("close", ignoreCase = true)) wantsClose = true
-            }
-        }
-        return ParsedRequestHead(method, path, host, contentLength, isChunked, wantsClose)
-    }
-
-    private fun parseHttpResponseHead(headerText: String): ParsedResponseHead {
-        val lines = headerText.split('\n')
-        val firstLine = lines.firstOrNull()?.trim().orEmpty()
-        val statusCode = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 200
-
-        var contentLength: Long? = null
-        var isChunked = false
-        var wantsClose = false
-
-        for (i in 1 until lines.size) {
-            val line = lines[i].trim()
-            if (line.isEmpty()) break
-            val colon = line.indexOf(':')
-            if (colon <= 0) continue
-            val name = line.substring(0, colon).trim().lowercase()
-            val value = line.substring(colon + 1).trim()
-            when (name) {
-                "content-length" -> contentLength = value.toLongOrNull()?.coerceAtLeast(0L)
-                "transfer-encoding" -> if (value.contains("chunked", ignoreCase = true)) isChunked = true
-                "connection" -> if (value.contains("close", ignoreCase = true)) wantsClose = true
-            }
-        }
-        return ParsedResponseHead(statusCode, contentLength, isChunked, wantsClose)
-    }
-
-    private fun forwardEntityBody(
-        stream: BufferedHttpStream,
-        out: OutputStream,
-        contentLength: Long?,
-        isChunked: Boolean,
-        isConnectionCloseFallback: Boolean
-    ) {
-        when {
-            isChunked -> forwardChunkedBody(stream, out)
-            contentLength != null && contentLength > 0L -> copyExactBytes(stream, out, contentLength)
-            isConnectionCloseFallback -> copyUntilEof(stream, out)
-        }
-    }
-
-    private fun forwardChunkedBody(stream: BufferedHttpStream, out: OutputStream) {
-        while (true) {
-            val line = readLineWithCrlf(stream) ?: throw EOFException("Unexpected EOF in chunk header")
-            out.write(line)
-            val sizeToken = String(line, Charsets.US_ASCII).trim().substringBefore(';').trim()
-            val chunkSize = sizeToken.toLongOrNull(16) ?: throw IllegalStateException("Bad chunk size: $sizeToken")
-            if (chunkSize == 0L) {
-                // Relay trailers until blank line
-                while (true) {
-                    val trailer = readLineWithCrlf(stream) ?: break
-                    out.write(trailer)
-                    if (trailer.size <= 2) break
-                }
-                break
-            }
-            copyExactBytes(stream, out, chunkSize)
-            val crlf = readLineWithCrlf(stream) ?: throw EOFException("Unexpected EOF after chunk body")
-            out.write(crlf)
-        }
-    }
-
-    private fun readLineWithCrlf(stream: BufferedHttpStream): ByteArray? {
-        val out = ByteArrayOutputStream(64)
-        while (out.size() < 8192) {
-            val b = stream.readByte()
-            if (b < 0) return null
-            out.write(b)
-            if (b == '\n'.code) return out.toByteArray()
-        }
-        return out.toByteArray()
-    }
-
-    private fun copyExactBytes(stream: BufferedHttpStream, out: OutputStream, count: Long) {
-        val buf = ByteArray(16384)
-        var remaining = count
-        while (remaining > 0L) {
-            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-            val n = stream.read(buf, 0, toRead)
-            if (n <= 0) throw EOFException("Truncated HTTP body ($remaining remaining)")
-            out.write(buf, 0, n)
-            remaining -= n.toLong()
-        }
-    }
-
-    private fun copyUntilEof(stream: BufferedHttpStream, out: OutputStream) {
-        val buf = ByteArray(16384)
-        while (true) {
-            val n = stream.read(buf, 0, buf.size)
-            if (n <= 0) break
-            out.write(buf, 0, n)
-            out.flush()
-        }
     }
 }
