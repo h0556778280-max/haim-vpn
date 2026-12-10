@@ -872,8 +872,12 @@ class TunSessionEngine(
                     return
                 }
                 val maxChunk = if (session.key.ipVersion == 4) 1440 else 1420
+                // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
+                // cutting selector wakeups and syscalls by an order of magnitude on downloads.
+                val room = session.clientWindow.toLong() - inFlightToClient(session)
+                val want = minOf(readBuf.capacity().toLong(), room).toInt().coerceAtLeast(1)
                 readBuf.clear()
-                readBuf.limit(maxChunk)
+                readBuf.limit(want)
                 val read = session.channel.read(readBuf)
                 if (read == -1) {
                     // Server closed connection
@@ -903,23 +907,28 @@ class TunSessionEngine(
                     bytesForwarded.addAndGet(read.toLong())
                     allowedPackets.incrementAndGet()
 
-                    val dataPkt = PacketParser.buildTcpPacket(
-                        ipVersion = session.key.ipVersion,
-                        srcIp = session.key.dstIp,
-                        dstIp = session.key.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seq = session.serverSeq,
-                        ack = session.clientNextSeq,
-                        flags = PacketParser.TCP_PSH or PacketParser.TCP_ACK,
-                        window = advertisedWindow(session),
-                        payload = payload,
-                        payloadOffset = 0,
-                        payloadLength = payload.size
-                    )
-                    session.serverSeq = (session.serverSeq + read.toLong()) and 0xFFFFFFFFL
+                    var offset = 0
+                    while (offset < payload.size) {
+                        val segLen = minOf(maxChunk, payload.size - offset)
+                        val dataPkt = PacketParser.buildTcpPacket(
+                            ipVersion = session.key.ipVersion,
+                            srcIp = session.key.dstIp,
+                            dstIp = session.key.srcIp,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seq = session.serverSeq,
+                            ack = session.clientNextSeq,
+                            flags = PacketParser.TCP_PSH or PacketParser.TCP_ACK,
+                            window = advertisedWindow(session),
+                            payload = payload,
+                            payloadOffset = offset,
+                            payloadLength = segLen
+                        )
+                        session.serverSeq = (session.serverSeq + segLen.toLong()) and 0xFFFFFFFFL
+                        enqueueTunWrite(dataPkt)
+                        offset += segLen
+                    }
                     session.bytesSentFromServer += read.toLong()
-                    enqueueTunWrite(dataPkt)
 
                     // Flow control: stop reading when the client window is full or TUN queue is large
                     if (shouldPauseRead(session)) {
