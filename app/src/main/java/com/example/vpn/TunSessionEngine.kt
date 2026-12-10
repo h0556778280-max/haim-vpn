@@ -67,10 +67,7 @@ class TunSessionEngine(
     val stats: StateFlow<VpnStats> = _stats.asStateFlow()
 
     private val commandQueue = ConcurrentLinkedQueue<EngineCommand>()
-    private val tunWriteQueue = ConcurrentLinkedQueue<ByteArray>()
 
-    // ConcurrentLinkedQueue.size() is O(n); keep explicit counters for the hot paths.
-    private val tunWriteQueueSize = AtomicInteger(0)
     private val pendingInboundPackets = AtomicInteger(0)
 
     private val selectorRef = AtomicReference<Selector?>(null)
@@ -80,6 +77,14 @@ class TunSessionEngine(
 
     private val tunInput = FileInputStream(tunFd.fileDescriptor)
     private val tunOutput = FileOutputStream(tunFd.fileDescriptor)
+    private val tunWriter = TunWriter(
+        output = tunOutput,
+        isRunning = { running.get() },
+        onDrained = {
+            commandQueue.offer(EngineCommand.ResumeReads)
+            selectorRef.get()?.wakeup()
+        }
+    )
 
     // Bounded LRU IP -> domain cache populated by DNS responses
     private val ipToDomainCache = DnsCache()
@@ -259,16 +264,11 @@ class TunSessionEngine(
         }
     }
 
-    private val tunWriteSignal = Object()
-
-    // Set when some TCP session stopped reading upstream because the TUN write queue was full.
-    private val readsPausedForQueue = AtomicBoolean(false)
-
     private fun shouldPauseRead(session: TcpSession): Boolean =
-        tunWriteQueueSize.get() > 256 || session.ep.isClientWindowFull()
+        tunWriter.isBacklogged() || session.ep.isClientWindowFull()
 
     private fun pauseRead(session: TcpSession, sk: SelectionKey) {
-        if (tunWriteQueueSize.get() > 256) readsPausedForQueue.set(true)
+        tunWriter.markReadsPaused()
         sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
     }
 
@@ -290,44 +290,9 @@ class TunSessionEngine(
         runCatching { session.channel.shutdownOutput() }
     }
 
-    private fun enqueueTunWrite(packetBytes: ByteArray) {
-        tunWriteQueue.offer(packetBytes)
-        tunWriteQueueSize.incrementAndGet()
-        synchronized(tunWriteSignal) {
-            tunWriteSignal.notify()
-        }
-    }
+    private fun enqueueTunWrite(packetBytes: ByteArray) = tunWriter.enqueue(packetBytes)
 
-    private fun runTunWriterLoop() {
-        while (running.get() || tunWriteQueue.isNotEmpty()) {
-            val pkt = tunWriteQueue.poll()
-            if (pkt != null) {
-                tunWriteQueueSize.decrementAndGet()
-                try {
-                    tunOutput.write(pkt)
-                } catch (_: Exception) {
-                    if (!running.get()) break
-                }
-                // Backlog drained enough: wake the selector so paused upstream reads can resume.
-                if (tunWriteQueueSize.get() < 64 && readsPausedForQueue.compareAndSet(true, false)) {
-                    commandQueue.offer(EngineCommand.ResumeReads)
-                    selectorRef.get()?.wakeup()
-                }
-            } else {
-                if (readsPausedForQueue.compareAndSet(true, false)) {
-                    commandQueue.offer(EngineCommand.ResumeReads)
-                    selectorRef.get()?.wakeup()
-                }
-                synchronized(tunWriteSignal) {
-                    if (tunWriteQueue.isEmpty() && running.get()) {
-                        // stop() interrupts this thread, so a long idle wait costs no latency
-                        // and avoids waking the CPU twice a second while the network is idle.
-                        runCatching { tunWriteSignal.wait(5_000L) }
-                    }
-                }
-            }
-        }
-    }
+    private fun runTunWriterLoop() = tunWriter.run()
 
     private fun runSelectorLoop(selector: Selector) {
         val tcpSessions = HashMap<SessionKey, TcpSession>()
