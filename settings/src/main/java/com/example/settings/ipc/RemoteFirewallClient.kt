@@ -1,10 +1,7 @@
 package com.example.settings.ipc
 
-import android.content.ContentProviderClient
 import android.content.Context
-import android.content.pm.PackageManager
 import android.database.ContentObserver
-import android.database.Cursor
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Bundle
@@ -25,7 +22,6 @@ import com.example.settings.model.FirewallSettings
 import com.example.settings.model.InstalledAppInfo
 import com.example.settings.model.LogGroupingMode
 import com.example.settings.model.NetworkContext
-import com.example.settings.model.NetworkTransport
 import com.example.settings.model.VpnStats
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,11 +38,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Settings-side mirror of the firewall that lives in the VPN app.
+ *
+ * Reads: every table is fetched through [IpcTransport] into a StateFlow; provider change notifications trigger
+ * a targeted refetch. Writes: each command is a provider `call`, followed by a refetch of the tables it affects.
+ * Nothing is stored locally, and every failure is surfaced as a connection state plus a "not saved" event.
+ */
 class RemoteFirewallClient(private val context: Context) {
 
+    private enum class Table { STATUS, APPS, APP_RULES, DOMAIN_RULES, LOGS, SIGNATURES }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val resolver = context.contentResolver
-    private val packageManager = context.packageManager
+    private val transport = IpcTransport(context)
     private val iconCache = ConcurrentHashMap<String, Drawable>()
 
     private val _connectionState = MutableStateFlow(ConnectionState.CONNECTING)
@@ -82,490 +86,217 @@ class RemoteFirewallClient(private val context: Context) {
     private val _saveErrorEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val saveErrorEvents: SharedFlow<String> = _saveErrorEvents.asSharedFlow()
 
-    private val refreshRequests = Channel<Uri?>(Channel.CONFLATED)
+    private val changeNotifications = Channel<Uri?>(Channel.CONFLATED)
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            refreshRequests.trySend(uri)
+            changeNotifications.trySend(uri)
         }
     }
 
     init {
         runCatching {
-            resolver.registerContentObserver(FirewallIpcContract.BASE_URI, true, observer)
+            context.contentResolver.registerContentObserver(FirewallIpcContract.BASE_URI, true, observer)
         }
         scope.launch {
             refreshAll()
-            for (uri in refreshRequests) {
+            for (uri in changeNotifications) {
                 delay(80L)
                 when (uri) {
-                    FirewallIpcContract.URI_STATUS -> fetchStatus()
-                    FirewallIpcContract.URI_APPS -> fetchApps()
-                    FirewallIpcContract.URI_APP_RULES -> fetchAppRules()
-                    FirewallIpcContract.URI_DOMAIN_RULES -> fetchDomainRules()
-                    FirewallIpcContract.URI_LOGS -> fetchLogs()
-                    FirewallIpcContract.URI_SIGNATURES -> fetchSignatures()
+                    FirewallIpcContract.URI_STATUS -> fetch(Table.STATUS)
+                    FirewallIpcContract.URI_APPS -> fetch(Table.APPS)
+                    FirewallIpcContract.URI_APP_RULES -> fetch(Table.APP_RULES)
+                    FirewallIpcContract.URI_DOMAIN_RULES -> fetch(Table.DOMAIN_RULES)
+                    FirewallIpcContract.URI_LOGS -> fetch(Table.LOGS)
+                    FirewallIpcContract.URI_SIGNATURES -> fetch(Table.SIGNATURES)
                     else -> refreshAll()
                 }
             }
         }
     }
 
+    // ---- App metadata ------------------------------------------------------------------------
+
     fun getAppIcon(packageName: String): Drawable? {
         if (packageName.startsWith("uid:")) return null
         iconCache[packageName]?.let { return it }
-        return runCatching {
-            packageManager.getApplicationIcon(packageName).also {
-                iconCache[packageName] = it
-            }
-        }.getOrNull()
+        return runCatching { context.packageManager.getApplicationIcon(packageName) }
+            .getOrNull()
+            ?.also { iconCache[packageName] = it }
     }
 
-    fun isVpnAppInstalled(): Boolean {
-        return runCatching {
-            packageManager.getPackageInfo(FirewallIpcContract.VPN_APP_PACKAGE, 0)
-            true
-        }.getOrDefault(false)
-    }
+    fun isVpnAppInstalled(): Boolean = transport.isVpnAppInstalled()
+
+    // ---- Reading -----------------------------------------------------------------------------
 
     suspend fun refreshAll() = withContext(Dispatchers.IO) {
-        if (!isVpnAppInstalled()) {
+        if (!transport.isVpnAppInstalled()) {
             _connectionState.value = ConnectionState.VPN_APP_MISSING
             _connectionError.value = "אפליקציית ה-VPN (חומת רשת) אינה מותקנת במכשיר."
             return@withContext
         }
-        val okStatus = fetchStatus()
-        if (!okStatus) return@withContext
-        fetchApps()
-        fetchAppRules()
-        fetchDomainRules()
-        fetchLogs()
-        fetchSignatures()
+        // Status first: if the provider is unreachable there is no point querying the other tables.
+        if (!fetch(Table.STATUS)) return@withContext
+        Table.entries.filter { it != Table.STATUS }.forEach { fetch(it) }
     }
 
-    private fun handleIpcException(t: Throwable): String {
-        return when (t) {
-            is SecurityException -> {
-                _connectionState.value = ConnectionState.SIGNATURE_MISMATCH
-                val msg = "אי התאמת חתימה מול אפליקציית ה-VPN — ההגדרה לא נשמרה."
-                _connectionError.value = "חוסר תאימות בחתימה בין אפליקציית ה-VPN להגדרות. התקן את שתי האפליקציות מאותה חתימה."
-                msg
-            }
-            else -> {
-                if (!isVpnAppInstalled()) {
-                    _connectionState.value = ConnectionState.VPN_APP_MISSING
-                    _connectionError.value = "אפליקציית ה-VPN אינה מותקנת במכשיר."
-                    "אפליקציית חומת הרשת אינה מותקנת — ההגדרה לא נשמרה."
-                } else {
-                    _connectionState.value = ConnectionState.ERROR
-                    _connectionError.value = "חלה שגיאת תקשורת מול אפליקציית ה-VPN (${t.javaClass.simpleName})"
-                    "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
+    /** Fetches one table into its StateFlow. Returns false (and records the problem) on failure. */
+    private fun fetch(table: Table): Boolean {
+        val failure: IpcOutcome.Failed? = when (table) {
+            Table.STATUS -> when (val out = transport.query(FirewallIpcContract.URI_STATUS) { c ->
+                if (!c.moveToFirst()) null else RowReader(c).let {
+                    Triple(FirewallRows.vpnStats(it), FirewallRows.networkContext(it), FirewallRows.settings(it))
+                }
+            }) {
+                is IpcOutcome.Failed -> out
+                is IpcOutcome.Ok -> {
+                    out.value?.let { (stats, net, settings) ->
+                        _vpnStats.value = stats
+                        _networkContext.value = net
+                        _settings.value = settings
+                    }
+                    _connectionState.value = ConnectionState.CONNECTED
+                    _connectionError.value = null
+                    null
                 }
             }
-        }
-    }
-
-    private fun handleProviderUnavailable(): String {
-        return if (!isVpnAppInstalled()) {
-            _connectionState.value = ConnectionState.VPN_APP_MISSING
-            _connectionError.value = "אפליקציית ה-VPN אינה מותקנת במכשיר."
-            "אפליקציית חומת הרשת אינה מותקנת — ההגדרה לא נשמרה."
-        } else {
-            _connectionState.value = ConnectionState.ERROR
-            _connectionError.value = "מנוע ה-VPN אינו זמין כרגע או לא החזיר תשובה."
-            "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
-        }
-    }
-
-    private inline fun <T> withUnstableClient(
-        onFailureMessage: (String) -> Unit = {},
-        block: (ContentProviderClient) -> T
-    ): T? {
-        var client: ContentProviderClient? = null
-        return try {
-            client = resolver.acquireUnstableContentProviderClient(FirewallIpcContract.AUTHORITY)
-            if (client == null) {
-                onFailureMessage(handleProviderUnavailable())
-                null
-            } else {
-                block(client)
-            }
-        } catch (t: Throwable) {
-            onFailureMessage(handleIpcException(t))
-            null
-        } finally {
-            runCatching { client?.close() }
-        }
-    }
-
-    private fun fetchStatus(): Boolean {
-        return withUnstableClient { client ->
-            val cursor = client.query(FirewallIpcContract.URI_STATUS, null, null, null, null)
-            if (cursor == null) {
-                handleProviderUnavailable()
-                return@withUnstableClient false
-            }
-            cursor.use { c ->
-                if (c.moveToFirst()) {
-                    _vpnStats.value = VpnStats(
-                        isRunning = c.getIntSafe("vpn_running") == 1,
-                        isAlwaysOnDetected = c.getIntSafe("vpn_always_on") == 1,
-                        activeTcpSessions = c.getIntSafe("active_tcp"),
-                        activeUdpSessions = c.getIntSafe("active_udp"),
-                        allowedPackets = c.getLongSafe("allowed_packets"),
-                        blockedPackets = c.getLongSafe("blocked_packets"),
-                        bytesForwarded = c.getLongSafe("bytes_forwarded"),
-                        lastError = c.getStringSafe("last_error")
-                    )
-                    val dnsRaw = c.getStringSafe("net_dns").orEmpty()
-                    _networkContext.value = NetworkContext(
-                        transport = parseEnum(c.getStringSafe("net_transport"), NetworkTransport.UNKNOWN),
-                        provider = parseEnum(c.getStringSafe("net_provider"), FilterProvider.UNKNOWN),
-                        isConnected = c.getIntSafe("net_connected") == 1,
-                        carrierOrNetworkName = c.getStringSafe("net_carrier").orEmpty(),
-                        interfaceName = c.getStringSafe("net_iface").orEmpty(),
-                        dnsServers = dnsRaw.split(',').filter { it.isNotBlank() },
-                        probeSummary = c.getStringSafe("net_probe_summary").orEmpty(),
-                        lastProbeTimestampMs = c.getLongSafe("net_probe_ts"),
-                        isManualProviderOverride = c.getIntSafe("net_manual_override") == 1,
-                        netfreeCertInstalled = c.getIntSafe("net_nf_cert") == 1,
-                        etrogCertInstalled = c.getIntSafe("net_etrog_cert") == 1,
-                        localCaInstalled = c.getIntSafe("net_local_ca_installed") == 1
-                    )
-                    val manualRaw = c.getStringSafe("set_manual_provider")
-                    _settings.value = FirewallSettings(
-                        vpnDesiredEnabled = c.getIntSafe("set_vpn_desired") == 1,
-                        defaultNewAppAction = parseEnum(c.getStringSafe("set_default_new_app"), AppRuleAction.BLOCK),
-                        defaultSystemAppAction = parseEnum(c.getStringSafe("set_default_system_app"), AppRuleAction.BLOCK),
-                        globalDomainMode = parseEnum(c.getStringSafe("set_global_domain_mode"), DomainFilterMode.WHITELIST_ONLY),
-                        domainMatchMode = parseEnum(c.getStringSafe("set_domain_match_mode"), DomainMatchMode.FLEXIBLE),
-                        logGroupingMode = parseEnum(c.getStringSafe("set_log_grouping_mode"), LogGroupingMode.EXACT),
-                        loggingEnabled = c.getIntSafe("set_logging_enabled", 1) == 1,
-                        showSystemApps = c.getIntSafe("set_show_system_apps") == 1,
-                        autoProbeOnNetworkChange = c.getIntSafe("set_auto_probe", 1) == 1,
-                        netfreeProbeUrl = c.getStringSafe("set_nf_url").orEmpty(),
-                        etrogProbeHost = c.getStringSafe("set_etrog_host").orEmpty(),
-                        etrogKeywords = c.getStringSafe("set_etrog_keywords").orEmpty(),
-                        manualProviderOverride = manualRaw?.takeIf { it.isNotBlank() }?.let { parseEnum(it, FilterProvider.UNKNOWN) },
-                        advancedSignatureProtection = c.getIntSafe("set_advanced_sig_protection") == 1
-                    )
-                }
-            }
-            _connectionState.value = ConnectionState.CONNECTED
-            _connectionError.value = null
-            true
-        } ?: false
-    }
-
-    private fun fetchApps() {
-        val list = ArrayList<InstalledAppInfo>()
-        val complete = runPagedQuery(FirewallIpcContract.URI_APPS) { c ->
-            val idxPkg = c.getColumnIndexOrThrow("package_name")
-            val idxUid = c.getColumnIndexOrThrow("uid")
-            val idxLbl = c.getColumnIndexOrThrow("label")
-            val idxSys = c.getColumnIndexOrThrow("is_system")
-            while (c.moveToNext()) {
-                list.add(
-                    InstalledAppInfo(
-                        packageName = c.getString(idxPkg),
-                        uid = c.getInt(idxUid),
-                        label = c.getString(idxLbl),
-                        isSystemApp = c.getInt(idxSys) == 1
-                    )
-                )
+            Table.APPS -> load(FirewallIpcContract.URI_APPS, FirewallRows::installedApp, _installedApps)
+            Table.APP_RULES -> load(FirewallIpcContract.URI_APP_RULES, FirewallRows::appRule, _appRules)
+            Table.DOMAIN_RULES -> load(FirewallIpcContract.URI_DOMAIN_RULES, FirewallRows::domainRule, _domainRules)
+            Table.SIGNATURES -> load(FirewallIpcContract.URI_SIGNATURES, FirewallRows::signature, _appSignatures)
+            Table.LOGS -> when (val out = transport.query(FirewallIpcContract.URI_LOGS) { c ->
+                RowReader(c).rows(FirewallRows::log)
+            }) {
+                is IpcOutcome.Failed -> out
+                is IpcOutcome.Ok -> { _logs.value = out.value; null }
             }
         }
-        if (complete) _installedApps.value = list
+        failure?.let(::recordProblem)
+        return failure == null
     }
 
-    private fun fetchAppRules() {
-        val list = ArrayList<AppRuleEntity>()
-        val complete = runPagedQuery(FirewallIpcContract.URI_APP_RULES) { c ->
-            val idxPkg = c.getColumnIndexOrThrow("package_name")
-            val idxDef = c.getColumnIndexOrThrow("default_action")
-            val idxWifi = c.getColumnIndexOrThrow("wifi_action")
-            val idxCell = c.getColumnIndexOrThrow("cellular_action")
-            val idxNf = c.getColumnIndexOrThrow("netfree_action")
-            val idxEt = c.getColumnIndexOrThrow("etrog_action")
-            val idxMode = c.getColumnIndexOrThrow("domain_filter_mode")
-            val idxUpd = c.getColumnIndexOrThrow("updated_at")
-            while (c.moveToNext()) {
-                list.add(
-                    AppRuleEntity(
-                        packageName = c.getString(idxPkg),
-                        defaultAction = parseEnum(c.getString(idxDef), AppRuleAction.ALLOW),
-                        wifiAction = parseEnum(c.getString(idxWifi), AppRuleAction.INHERIT),
-                        cellularAction = parseEnum(c.getString(idxCell), AppRuleAction.INHERIT),
-                        netfreeAction = parseEnum(c.getString(idxNf), AppRuleAction.INHERIT),
-                        etrogAction = parseEnum(c.getString(idxEt), AppRuleAction.INHERIT),
-                        domainFilterMode = parseEnum(c.getString(idxMode), DomainFilterMode.USE_GLOBAL),
-                        updatedAt = c.getLong(idxUpd)
-                    )
-                )
-            }
-        }
-        if (complete) _appRules.value = list
+    private fun <T : Any> load(
+        uri: Uri,
+        map: (RowReader) -> T,
+        target: MutableStateFlow<List<T>>
+    ): IpcOutcome.Failed? = when (val out = transport.queryAll(uri) { c -> RowReader(c).rows(map) }) {
+        is IpcOutcome.Failed -> out
+        is IpcOutcome.Ok -> { target.value = out.value; null }
     }
 
-    private fun fetchDomainRules() {
-        val list = ArrayList<DomainRuleEntity>()
-        val complete = runPagedQuery(FirewallIpcContract.URI_DOMAIN_RULES) { c ->
-            val idxId = c.getColumnIndexOrThrow("id")
-            val idxPat = c.getColumnIndexOrThrow("pattern")
-            val idxType = c.getColumnIndexOrThrow("list_type")
-            val idxScope = c.getColumnIndexOrThrow("scope")
-            val idxPkg = c.getColumnIndexOrThrow("package_name")
-            val idxEn = c.getColumnIndexOrThrow("enabled")
-            val idxCreated = c.getColumnIndexOrThrow("created_at")
-            while (c.moveToNext()) {
-                list.add(
-                    DomainRuleEntity(
-                        id = c.getLong(idxId),
-                        pattern = c.getString(idxPat),
-                        pathPattern = c.getStringSafe("path_pattern"),
-                        includeSubpaths = c.getIntSafe("include_subpaths", 1) == 1,
-                        listType = parseEnum(c.getString(idxType), DomainListType.BLACKLIST),
-                        scope = parseEnum(c.getString(idxScope), ConditionScope.ALWAYS),
-                        matchMode = parseEnum(c.getStringSafe("match_mode"), DomainMatchMode.FLEXIBLE),
-                        packageName = c.getString(idxPkg),
-                        enabled = c.getInt(idxEn) == 1,
-                        createdAt = c.getLong(idxCreated)
-                    )
-                )
-            }
-        }
-        if (complete) _domainRules.value = list
+    private fun recordProblem(failure: IpcOutcome.Failed) {
+        _connectionState.value = failure.state
+        _connectionError.value = failure.banner
     }
 
-    private fun fetchLogs() {
-        runQuery(FirewallIpcContract.URI_LOGS) { c ->
-            val list = ArrayList<ConnectionLogEntity>(c.count)
-            val idxId = c.getColumnIndexOrThrow("id")
-            val idxTs = c.getColumnIndexOrThrow("timestamp")
-            val idxUid = c.getColumnIndexOrThrow("uid")
-            val idxPkg = c.getColumnIndexOrThrow("package_name")
-            val idxLbl = c.getColumnIndexOrThrow("app_label")
-            val idxIp = c.getColumnIndexOrThrow("dst_ip")
-            val idxPort = c.getColumnIndexOrThrow("dst_port")
-            val idxProto = c.getColumnIndexOrThrow("protocol")
-            val idxDom = c.getColumnIndexOrThrow("domain")
-            val idxAll = c.getColumnIndexOrThrow("allowed")
-            val idxReas = c.getColumnIndexOrThrow("reason")
-            val idxTr = c.getColumnIndexOrThrow("transport")
-            val idxPr = c.getColumnIndexOrThrow("provider")
-            while (c.moveToNext()) {
-                list.add(
-                    ConnectionLogEntity(
-                        id = c.getLong(idxId),
-                        timestamp = c.getLong(idxTs),
-                        uid = c.getInt(idxUid),
-                        packageName = c.getString(idxPkg),
-                        appLabel = c.getString(idxLbl),
-                        destinationIp = c.getString(idxIp),
-                        destinationPort = c.getInt(idxPort),
-                        protocol = c.getString(idxProto),
-                        domain = c.getString(idxDom),
-                        allowed = c.getInt(idxAll) == 1,
-                        reason = c.getString(idxReas),
-                        transport = parseEnum(c.getString(idxTr), NetworkTransport.UNKNOWN),
-                        provider = parseEnum(c.getString(idxPr), FilterProvider.UNKNOWN)
-                    )
-                )
-            }
-            _logs.value = list
-        }
-    }
-
-    private fun fetchSignatures() {
-        val list = ArrayList<AppSignatureInfo>()
-        val complete = runPagedQuery(FirewallIpcContract.URI_SIGNATURES) { c ->
-            val idxPkg = c.getColumnIndexOrThrow("package_name")
-            val idxSha = c.getColumnIndexOrThrow("signature_sha256")
-            val idxRec = c.getColumnIndexOrThrow("recorded_at")
-            while (c.moveToNext()) {
-                list.add(
-                    AppSignatureInfo(
-                        packageName = c.getString(idxPkg),
-                        signatureSha256 = c.getString(idxSha),
-                        recordedAt = c.getLong(idxRec)
-                    )
-                )
-            }
-        }
-        if (complete) _appSignatures.value = list
-    }
+    // ---- Writing -----------------------------------------------------------------------------
 
     /**
-     * Reads a large table in pages (offset/limit query params) so a single Cursor never exceeds the
-     * binder/CursorWindow size limit. Returns true only if every page was read successfully.
+     * Sends one command to the VPN app, then refetches [refresh]. Failures update the connection state and, if
+     * [reportFailure] is set, emit a "not saved" event. Returns the reply bundle, or null if unreachable.
      */
-    private fun runPagedQuery(uri: Uri, pageSize: Int = 300, onPage: (Cursor) -> Unit): Boolean {
-        var offset = 0
-        repeat(1000) {
-            val pageUri = uri.buildUpon()
-                .appendQueryParameter("offset", offset.toString())
-                .appendQueryParameter("limit", pageSize.toString())
-                .build()
-            var count = -1
-            withUnstableClient { client ->
-                client.query(pageUri, null, null, null, null)?.use { c ->
-                    count = c.count
-                    onPage(c)
-                }
-            }
-            if (count < 0) return false
-            // Fewer rows than requested = last page; more rows = provider without paging support returned everything.
-            if (count != pageSize) return true
-            offset += pageSize
-        }
-        return false
-    }
-
-    private inline fun runQuery(uri: Uri, crossinline block: (Cursor) -> Unit) {
-        withUnstableClient { client ->
-            client.query(uri, null, null, null, null)?.use(block)
-        }
-    }
-
-    private suspend fun callMethod(
+    private suspend fun command(
         method: String,
-        extras: Bundle = Bundle(),
-        emitSaveErrorOnFailure: Boolean = true
+        vararg refresh: Table,
+        reportFailure: Boolean = true,
+        build: Bundle.() -> Unit = {}
     ): Bundle? = withContext(Dispatchers.IO) {
-        withUnstableClient(
-            onFailureMessage = { msg ->
-                if (emitSaveErrorOnFailure) _saveErrorEvents.tryEmit(msg)
+        val reply = when (val out = transport.call(method, Bundle().apply(build))) {
+            is IpcOutcome.Failed -> {
+                recordProblem(out)
+                if (reportFailure) _saveErrorEvents.tryEmit(out.saveMessage)
+                null
             }
-        ) { client ->
-            val bundle = client.call(method, null, extras)
-            if (bundle == null) {
-                if (emitSaveErrorOnFailure) {
-                    _saveErrorEvents.tryEmit("חלה שגיאת תקשורת — ההגדרה לא נשמרה.")
+            is IpcOutcome.Ok -> out.value.also { bundle ->
+                if (reportFailure && !bundle.getBoolean(FirewallIpcContract.KEY_OK, true)) {
+                    val err = bundle.getString(FirewallIpcContract.KEY_ERROR)
+                    _saveErrorEvents.tryEmit(
+                        if (!err.isNullOrBlank()) "שגיאה בשמירה: $err" else "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
+                    )
                 }
-            } else if (!bundle.getBoolean(FirewallIpcContract.KEY_OK, true) && emitSaveErrorOnFailure) {
-                val err = bundle.getString(FirewallIpcContract.KEY_ERROR)
-                _saveErrorEvents.tryEmit(
-                    if (!err.isNullOrBlank()) "שגיאה בשמירה: $err"
-                    else "חלה שגיאת תקשורת — ההגדרה לא נשמרה."
-                )
             }
-            bundle
         }
+        refresh.forEach { fetch(it) }
+        reply
     }
 
-    private fun Cursor.getIntSafe(column: String, default: Int = 0): Int {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getInt(idx) else default
-    }
+    private fun unreachable(): IllegalStateException =
+        IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת")
 
-    private fun Cursor.getLongSafe(column: String, default: Long = 0L): Long {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getLong(idx) else default
-    }
+    suspend fun triggerProbe() { command(FirewallIpcContract.METHOD_TRIGGER_PROBE, Table.STATUS) }
 
-    private fun Cursor.getStringSafe(column: String): String? {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getString(idx) else null
-    }
+    suspend fun refreshApps() { command(FirewallIpcContract.METHOD_REFRESH_APPS, Table.APPS) }
 
-    suspend fun triggerProbe() {
-        callMethod(FirewallIpcContract.METHOD_TRIGGER_PROBE)
-        fetchStatus()
-    }
-
-    suspend fun refreshApps() {
-        callMethod(FirewallIpcContract.METHOD_REFRESH_APPS)
-        fetchApps()
-    }
+    // Global settings -------------------------------------------------------------------------
 
     suspend fun setDefaultNewAppAction(action: AppRuleAction) {
-        callMethod(FirewallIpcContract.METHOD_SET_DEFAULT_NEW_APP_ACTION, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_DEFAULT_NEW_APP_ACTION, Table.STATUS) {
             putString(FirewallIpcContract.KEY_ACTION, action.name)
-        })
-        fetchStatus()
+        }
     }
 
     suspend fun setDefaultSystemAppAction(action: AppRuleAction) {
-        callMethod(FirewallIpcContract.METHOD_SET_DEFAULT_SYSTEM_APP_ACTION, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_DEFAULT_SYSTEM_APP_ACTION, Table.STATUS) {
             putString(FirewallIpcContract.KEY_ACTION, action.name)
-        })
-        fetchStatus()
+        }
     }
 
     suspend fun setGlobalDomainMode(mode: DomainFilterMode) {
-        callMethod(FirewallIpcContract.METHOD_SET_GLOBAL_DOMAIN_MODE, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_GLOBAL_DOMAIN_MODE, Table.STATUS) {
             putString(FirewallIpcContract.KEY_MODE, mode.name)
-        })
-        fetchStatus()
+        }
     }
 
     suspend fun setDomainMatchMode(mode: DomainMatchMode) {
-        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_MATCH_MODE, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_DOMAIN_MATCH_MODE, Table.STATUS) {
             putString(FirewallIpcContract.KEY_MODE, mode.name)
-        })
-        fetchStatus()
+        }
     }
 
     suspend fun setLogGroupingMode(mode: LogGroupingMode) {
-        callMethod(FirewallIpcContract.METHOD_SET_LOG_GROUPING_MODE, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_LOG_GROUPING_MODE, Table.STATUS) {
             putString(FirewallIpcContract.KEY_MODE, mode.name)
-        })
-        fetchStatus()
+        }
     }
 
-    suspend fun setLoggingEnabled(enabled: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_LOGGING_ENABLED, Bundle().apply {
-            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
-        })
-        fetchStatus()
-    }
+    suspend fun setLoggingEnabled(enabled: Boolean) = setFlag(FirewallIpcContract.METHOD_SET_LOGGING_ENABLED, enabled)
 
-    suspend fun setShowSystemApps(show: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_SHOW_SYSTEM_APPS, Bundle().apply {
-            putBoolean(FirewallIpcContract.KEY_ENABLED, show)
-        })
-        fetchStatus()
-    }
+    suspend fun setShowSystemApps(show: Boolean) = setFlag(FirewallIpcContract.METHOD_SET_SHOW_SYSTEM_APPS, show)
 
-    suspend fun setAutoProbe(enabled: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_AUTO_PROBE, Bundle().apply {
-            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
-        })
-        fetchStatus()
+    suspend fun setAutoProbe(enabled: Boolean) = setFlag(FirewallIpcContract.METHOD_SET_AUTO_PROBE, enabled)
+
+    private suspend fun setFlag(method: String, value: Boolean) {
+        command(method, Table.STATUS) { putBoolean(FirewallIpcContract.KEY_ENABLED, value) }
     }
 
     suspend fun setManualProviderOverride(provider: FilterProvider?) {
-        callMethod(FirewallIpcContract.METHOD_SET_MANUAL_PROVIDER, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_MANUAL_PROVIDER, Table.STATUS) {
             if (provider != null) putString(FirewallIpcContract.KEY_PROVIDER, provider.name)
-        })
-        fetchStatus()
+        }
     }
 
     suspend fun setAdvancedSignatureProtection(enabled: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_ADVANCED_SIGNATURE_PROTECTION, Bundle().apply {
-            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
-        })
-        fetchStatus()
-        fetchSignatures()
-        fetchAppRules()
-        fetchDomainRules()
+        command(
+            FirewallIpcContract.METHOD_SET_ADVANCED_SIGNATURE_PROTECTION,
+            Table.STATUS, Table.SIGNATURES, Table.APP_RULES, Table.DOMAIN_RULES
+        ) { putBoolean(FirewallIpcContract.KEY_ENABLED, enabled) }
     }
 
     suspend fun updateProbeConfig(netfreeUrl: String, etrogHost: String, etrogKeywords: String) {
-        callMethod(FirewallIpcContract.METHOD_UPDATE_PROBE_CONFIG, Bundle().apply {
+        command(FirewallIpcContract.METHOD_UPDATE_PROBE_CONFIG, Table.STATUS) {
             putString(FirewallIpcContract.KEY_NETFREE_URL, netfreeUrl)
             putString(FirewallIpcContract.KEY_ETROG_HOST, etrogHost)
             putString(FirewallIpcContract.KEY_ETROG_KEYWORDS, etrogKeywords)
-        })
-        fetchStatus()
+        }
     }
 
+    // App rules --------------------------------------------------------------------------------
+
     suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
-        callMethod(FirewallIpcContract.METHOD_SET_APP_DEFAULT_ACTION, Bundle().apply {
+        command(FirewallIpcContract.METHOD_SET_APP_DEFAULT_ACTION, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
             putString(FirewallIpcContract.KEY_ACTION, action.name)
-        })
-        fetchAppRules()
+        }
     }
 
     suspend fun updateAppRuleFields(
@@ -577,7 +308,7 @@ class RemoteFirewallClient(private val context: Context) {
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) {
-        callMethod(FirewallIpcContract.METHOD_UPDATE_APP_RULE_FIELDS, Bundle().apply {
+        command(FirewallIpcContract.METHOD_UPDATE_APP_RULE_FIELDS, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
             defaultAction?.let { putString(FirewallIpcContract.KEY_DEFAULT_ACTION, it.name) }
             wifiAction?.let { putString(FirewallIpcContract.KEY_WIFI_ACTION, it.name) }
@@ -585,25 +316,22 @@ class RemoteFirewallClient(private val context: Context) {
             netfreeAction?.let { putString(FirewallIpcContract.KEY_NETFREE_ACTION, it.name) }
             etrogAction?.let { putString(FirewallIpcContract.KEY_ETROG_ACTION, it.name) }
             domainFilterMode?.let { putString(FirewallIpcContract.KEY_DOMAIN_FILTER_MODE, it.name) }
-        })
-        fetchAppRules()
+        }
     }
 
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) {
-        callMethod(FirewallIpcContract.METHOD_APPLY_ALL_SYSTEM_APPS, Bundle().apply {
+        command(FirewallIpcContract.METHOD_APPLY_ALL_SYSTEM_APPS, Table.STATUS, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_ACTION, action.name)
-        })
-        fetchStatus()
-        fetchAppRules()
+        }
     }
 
     suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) {
-        callMethod(FirewallIpcContract.METHOD_RESET_SYSTEM_APPS, Bundle().apply {
+        command(FirewallIpcContract.METHOD_RESET_SYSTEM_APPS, Table.STATUS, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_ACTION, defaultAction.name)
-        })
-        fetchStatus()
-        fetchAppRules()
+        }
     }
+
+    // Domain rules -----------------------------------------------------------------------------
 
     suspend fun addDomainRule(
         pattern: String,
@@ -613,16 +341,10 @@ class RemoteFirewallClient(private val context: Context) {
         packageName: String?,
         includeSubpaths: Boolean = true
     ) {
-        callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULE, Bundle().apply {
+        command(FirewallIpcContract.METHOD_ADD_DOMAIN_RULE, Table.DOMAIN_RULES, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_PATTERN, pattern)
-            putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
-            putString(FirewallIpcContract.KEY_SCOPE, scope.name)
-            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
-            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
-            if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
-        })
-        fetchDomainRules()
-        fetchAppRules()
+            putRuleOptions(listType, scope, matchMode, packageName, includeSubpaths)
+        }
     }
 
     suspend fun addDomainRulesBulk(
@@ -633,100 +355,93 @@ class RemoteFirewallClient(private val context: Context) {
         packageName: String?,
         includeSubpaths: Boolean = true
     ) {
-        callMethod(FirewallIpcContract.METHOD_ADD_DOMAIN_RULES_BULK, Bundle().apply {
+        command(FirewallIpcContract.METHOD_ADD_DOMAIN_RULES_BULK, Table.DOMAIN_RULES, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_RAW_LINES, rawLines)
-            putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
-            putString(FirewallIpcContract.KEY_SCOPE, scope.name)
-            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
-            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
-            if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
-        })
-        fetchDomainRules()
-        fetchAppRules()
-    }
-
-    suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_ENABLED, Bundle().apply {
-            putLong(FirewallIpcContract.KEY_ID, id)
-            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
-        })
-        fetchDomainRules()
-    }
-
-    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
-        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_MATCH_MODE, Bundle().apply {
-            putLong(FirewallIpcContract.KEY_ID, id)
-            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
-        })
-        fetchDomainRules()
-    }
-
-    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
-        callMethod(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_INCLUDE_SUBPATHS, Bundle().apply {
-            putLong(FirewallIpcContract.KEY_ID, id)
-            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
-        })
-        fetchDomainRules()
-    }
-
-    suspend fun deleteDomainRule(id: Long) {
-        callMethod(FirewallIpcContract.METHOD_DELETE_DOMAIN_RULE, Bundle().apply {
-            putLong(FirewallIpcContract.KEY_ID, id)
-        })
-        fetchDomainRules()
-    }
-
-    suspend fun fetchCaCertDer(): Result<ByteArray> {
-        val bundle = callMethod(FirewallIpcContract.METHOD_GET_CA_CERT, emitSaveErrorOnFailure = true)
-            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
-        val bytes = bundle.getByteArray(FirewallIpcContract.KEY_CERT_BYTES)
-        fetchStatus()
-        return if (bytes != null && bytes.isNotEmpty()) {
-            Result.success(bytes)
-        } else {
-            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "יצירת תעודת האבטחה נכשלה"))
+            putRuleOptions(listType, scope, matchMode, packageName, includeSubpaths)
         }
     }
 
-    suspend fun clearLogs() {
-        callMethod(FirewallIpcContract.METHOD_CLEAR_LOGS)
-        fetchLogs()
+    private fun Bundle.putRuleOptions(
+        listType: DomainListType,
+        scope: ConditionScope,
+        matchMode: DomainMatchMode,
+        packageName: String?,
+        includeSubpaths: Boolean
+    ) {
+        putString(FirewallIpcContract.KEY_LIST_TYPE, listType.name)
+        putString(FirewallIpcContract.KEY_SCOPE, scope.name)
+        putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
+        putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
+        if (packageName != null) putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
+    }
+
+    suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
+        command(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_ENABLED, Table.DOMAIN_RULES) {
+            putLong(FirewallIpcContract.KEY_ID, id)
+            putBoolean(FirewallIpcContract.KEY_ENABLED, enabled)
+        }
+    }
+
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
+        command(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_MATCH_MODE, Table.DOMAIN_RULES) {
+            putLong(FirewallIpcContract.KEY_ID, id)
+            putString(FirewallIpcContract.KEY_MATCH_MODE, matchMode.name)
+        }
+    }
+
+    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
+        command(FirewallIpcContract.METHOD_SET_DOMAIN_RULE_INCLUDE_SUBPATHS, Table.DOMAIN_RULES) {
+            putLong(FirewallIpcContract.KEY_ID, id)
+            putBoolean(FirewallIpcContract.KEY_INCLUDE_SUBPATHS, includeSubpaths)
+        }
+    }
+
+    suspend fun deleteDomainRule(id: Long) {
+        command(FirewallIpcContract.METHOD_DELETE_DOMAIN_RULE, Table.DOMAIN_RULES) {
+            putLong(FirewallIpcContract.KEY_ID, id)
+        }
+    }
+
+    // Logs, certificate, backup ------------------------------------------------------------------
+
+    suspend fun clearLogs() { command(FirewallIpcContract.METHOD_CLEAR_LOGS, Table.LOGS) }
+
+    suspend fun fetchCaCertDer(): Result<ByteArray> {
+        val reply = command(FirewallIpcContract.METHOD_GET_CA_CERT, Table.STATUS)
+            ?: return Result.failure(unreachable())
+        val bytes = reply.getByteArray(FirewallIpcContract.KEY_CERT_BYTES)
+        return if (bytes != null && bytes.isNotEmpty()) {
+            Result.success(bytes)
+        } else {
+            Result.failure(IllegalStateException(reply.getString(FirewallIpcContract.KEY_ERROR) ?: "יצירת תעודת האבטחה נכשלה"))
+        }
     }
 
     suspend fun exportBackupJson(): Result<String> {
-        val bundle = callMethod(FirewallIpcContract.METHOD_EXPORT_BACKUP, emitSaveErrorOnFailure = false)
-            ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
-        val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
-        val json = bundle.getString(FirewallIpcContract.KEY_BACKUP_JSON)
-        return if (ok && !json.isNullOrBlank()) {
+        val reply = command(FirewallIpcContract.METHOD_EXPORT_BACKUP, reportFailure = false)
+            ?: return Result.failure(unreachable())
+        val json = reply.getString(FirewallIpcContract.KEY_BACKUP_JSON)
+        return if (reply.getBoolean(FirewallIpcContract.KEY_OK, false) && !json.isNullOrBlank()) {
             Result.success(json)
         } else {
-            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "ייצוא ההגדרות נכשל"))
+            Result.failure(IllegalStateException(reply.getString(FirewallIpcContract.KEY_ERROR) ?: "ייצוא ההגדרות נכשל"))
         }
     }
 
     suspend fun importBackupJson(json: String): Result<Pair<Int, Int>> {
-        val bundle = callMethod(
+        val reply = command(
             FirewallIpcContract.METHOD_IMPORT_BACKUP,
-            Bundle().apply { putString(FirewallIpcContract.KEY_BACKUP_JSON, json) },
-            emitSaveErrorOnFailure = false
-        ) ?: return Result.failure(IllegalStateException(_connectionError.value ?: "חלה שגיאת תקשורת מול חומת הרשת"))
+            Table.STATUS, Table.APP_RULES, Table.DOMAIN_RULES,
+            reportFailure = false
+        ) { putString(FirewallIpcContract.KEY_BACKUP_JSON, json) } ?: return Result.failure(unreachable())
 
-        val ok = bundle.getBoolean(FirewallIpcContract.KEY_OK, false)
-        return if (ok) {
-            fetchStatus()
-            fetchAppRules()
-            fetchDomainRules()
-            val appCount = bundle.getInt(FirewallIpcContract.KEY_APP_RULES_COUNT, 0)
-            val domainCount = bundle.getInt(FirewallIpcContract.KEY_DOMAIN_RULES_COUNT, 0)
-            Result.success(appCount to domainCount)
+        return if (reply.getBoolean(FirewallIpcContract.KEY_OK, false)) {
+            Result.success(
+                reply.getInt(FirewallIpcContract.KEY_APP_RULES_COUNT, 0) to
+                    reply.getInt(FirewallIpcContract.KEY_DOMAIN_RULES_COUNT, 0)
+            )
         } else {
-            Result.failure(IllegalStateException(bundle.getString(FirewallIpcContract.KEY_ERROR) ?: "ייבוא ההגדרות נכשל"))
+            Result.failure(IllegalStateException(reply.getString(FirewallIpcContract.KEY_ERROR) ?: "ייבוא ההגדרות נכשל"))
         }
-    }
-
-    private inline fun <reified T : Enum<T>> parseEnum(raw: String?, fallback: T): T {
-        if (raw.isNullOrBlank()) return fallback
-        return runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)
     }
 }
