@@ -144,13 +144,16 @@ class RemoteFirewallClient(private val context: Context) {
     private fun fetch(table: Table): Boolean {
         val failure: IpcOutcome.Failed? = when (table) {
             Table.STATUS -> when (val out = transport.query(FirewallIpcContract.URI_STATUS) { c ->
-                if (!c.moveToFirst()) null else RowReader(c).let {
-                    Triple(FirewallRows.vpnStats(it), FirewallRows.networkContext(it), FirewallRows.settings(it))
+                if (!c.moveToFirst()) {
+                    emptyList()
+                } else {
+                    val row = RowReader(c)
+                    listOf(Triple(FirewallRows.vpnStats(row), FirewallRows.networkContext(row), FirewallRows.settings(row)))
                 }
             }) {
                 is IpcOutcome.Failed -> out
                 is IpcOutcome.Ok -> {
-                    out.value?.let { (stats, net, settings) ->
+                    out.value.firstOrNull()?.let { (stats, net, settings) ->
                         _vpnStats.value = stats
                         _networkContext.value = net
                         _settings.value = settings
