@@ -65,6 +65,8 @@ import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.DomainListType
 import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.LogGroupingMode
+import com.example.settings.ui.logs.GroupedLogEntry
+import com.example.settings.ui.logs.LogGrouping
 import com.example.settings.ui.BackupFeedback
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.PendingBackupImport
@@ -80,33 +82,6 @@ import java.util.Date
 import java.util.Locale
 
 private enum class LogFilter { ALL, BLOCKED, ALLOWED }
-
-private data class GroupedLogEntry(
-    val key: String,
-    val representative: ConnectionLogEntity,
-    val displayTarget: String,
-    val count: Int,
-    val groupedBaseDomain: String?
-)
-
-private val MULTI_PART_SLDS = setOf(
-    "co", "com", "org", "net", "gov", "ac", "edu", "muni", "k12", "idf"
-)
-
-private fun extractBaseDomainOrIp(domain: String?, ip: String): String {
-    val hostOnly = domain?.trim()?.substringBefore('/')?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return ip
-    if (':' in hostOnly) return hostOnly // IPv6
-    val parts = hostOnly.split('.').filter { it.isNotEmpty() }
-    if (parts.all { part -> part.all { it.isDigit() } }) return hostOnly // IPv4
-    if (parts.size <= 2) return hostOnly
-    val tld = parts.last()
-    val sld = parts[parts.size - 2]
-    return if (tld.length == 2 && sld in MULTI_PART_SLDS && parts.size >= 3) {
-        parts.takeLast(3).joinToString(".")
-    } else {
-        parts.takeLast(2).joinToString(".")
-    }
-}
 
 @Composable
 fun LogsAndSettingsScreen(
@@ -283,58 +258,7 @@ fun LogsAndSettingsScreen(
                 }
 
                 val displayEntries = remember(filteredLogs, groupingMode) {
-                    when (groupingMode) {
-                        LogGroupingMode.NONE -> filteredLogs.map { log ->
-                            GroupedLogEntry(
-                                key = "raw_${log.id}",
-                                representative = log,
-                                displayTarget = "${log.domain ?: log.destinationIp}:${log.destinationPort} (${log.protocol})",
-                                count = 1,
-                                groupedBaseDomain = null
-                            )
-                        }
-                        LogGroupingMode.EXACT -> {
-                            filteredLogs
-                                .groupBy { log ->
-                                    val hostKey = log.domain?.lowercase() ?: log.destinationIp
-                                    "${log.packageName}|$hostKey|${log.destinationPort}|${log.protocol}|${log.allowed}"
-                                }
-                                .map { (groupKey, items) ->
-                                    val rep = items.first()
-                                    GroupedLogEntry(
-                                        key = "exact_${rep.id}_${groupKey.hashCode()}",
-                                        representative = rep,
-                                        displayTarget = "${rep.domain ?: rep.destinationIp}:${rep.destinationPort} (${rep.protocol})",
-                                        count = items.size,
-                                        groupedBaseDomain = null
-                                    )
-                                }
-                        }
-                        LogGroupingMode.FLEXIBLE -> {
-                            filteredLogs
-                                .groupBy { log ->
-                                    val base = extractBaseDomainOrIp(log.domain, log.destinationIp)
-                                    "${log.packageName}|$base|${log.allowed}"
-                                }
-                                .map { (groupKey, items) ->
-                                    val rep = items.first()
-                                    val baseTarget = extractBaseDomainOrIp(rep.domain, rep.destinationIp)
-                                    val distinctHosts = items.map { (it.domain ?: it.destinationIp).lowercase() }.distinct()
-                                    val summaryTarget = when {
-                                        distinctHosts.size > 1 -> "$baseTarget (${distinctHosts.size} כתובות שונות)"
-                                        rep.domain != null && rep.domain.lowercase() != baseTarget -> "$baseTarget · ${rep.domain}"
-                                        else -> "${rep.domain ?: rep.destinationIp}:${rep.destinationPort} (${rep.protocol})"
-                                    }
-                                    GroupedLogEntry(
-                                        key = "flex_${rep.id}_${groupKey.hashCode()}",
-                                        representative = rep,
-                                        displayTarget = summaryTarget,
-                                        count = items.size,
-                                        groupedBaseDomain = if (!rep.domain.isNullOrBlank()) baseTarget else null
-                                    )
-                                }
-                        }
-                    }
+                    LogGrouping.group(filteredLogs, groupingMode)
                 }
 
                 if (displayEntries.isEmpty()) {
