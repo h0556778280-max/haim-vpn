@@ -1,9 +1,7 @@
 package com.example.settings
 
-import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
-import android.security.KeyChain
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -56,7 +54,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.settings.ipc.FirewallIpcContract
 import com.example.settings.ui.SettingsViewModel
 import com.example.settings.ui.screens.AppsScreen
 import com.example.settings.ui.screens.DashboardScreen
@@ -118,15 +115,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
         }
     }
 
-    val openVpnApp: () -> Unit = {
-        runCatching {
-            val launch = context.packageManager.getLaunchIntentForPackage(FirewallIpcContract.VPN_APP_PACKAGE)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-            }
-        }
-    }
+    val openVpnApp: () -> Unit = { SystemIntents.openVpnApp(context) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -139,37 +128,10 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val openVpnSettings: () -> Unit = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-    }
-
-    val openBatterySettings: () -> Unit = {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-
+    val openVpnSettings: () -> Unit = { SystemIntents.openVpnSettings(context) }
+    val openBatterySettings: () -> Unit = { SystemIntents.openBatterySettings(context) }
     val installCaCert: () -> Unit = {
-        viewModel.fetchCaCertForInstall { derBytes ->
-            runCatching {
-                val intent = KeyChain.createInstallIntent().apply {
-                    putExtra(KeyChain.EXTRA_CERTIFICATE, derBytes)
-                    putExtra(KeyChain.EXTRA_NAME, "NetWall Path Filter CA")
-                }
-                context.startActivity(intent)
-            }.onFailure {
-                runCatching {
-                    context.startActivity(
-                        Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
-            }
-        }
+        viewModel.fetchCaCertForInstall { der -> SystemIntents.installCaCertificate(context, der) }
     }
 
     val navigateTo: (String) -> Unit = { route ->
