@@ -19,20 +19,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
-import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -59,9 +60,7 @@ class TunSessionEngine(
     @Volatile
     private var httpsPathProxy: HttpsPathInspectionProxy? = null
 
-    private val allowedPackets = AtomicLong(0L)
-    private val blockedPackets = AtomicLong(0L)
-    private val bytesForwarded = AtomicLong(0L)
+    private val counters = EngineCounters()
 
     private val _stats = MutableStateFlow(VpnStats(isRunning = true, isAlwaysOnDetected = isAlwaysOn))
     val stats: StateFlow<VpnStats> = _stats.asStateFlow()
@@ -91,6 +90,17 @@ class TunSessionEngine(
 
     private val connectionLogger = ConnectionLogger(settings = { repository.ruleEvaluator.getCurrentSettings() })
     private val uidCache = UidCache(clock = { android.os.SystemClock.elapsedRealtime() })
+
+    private val udp = UdpRelay(
+        repository = repository,
+        networkDetector = networkDetector,
+        protect = { vpnService.protect(it) },
+        tun = tunWriter,
+        dnsCache = ipToDomainCache,
+        counters = counters,
+        resolveUid = { resolveUid(PacketParser.PROTO_UDP, it) },
+        log = ::recordLog
+    )
 
     private sealed interface EngineCommand {
         data class HandlePacket(val packet: PacketParser.ParsedPacket, val rawData: ByteArray, val rawLen: Int) : EngineCommand
@@ -131,20 +141,6 @@ class TunSessionEngine(
         var outputShutdown: Boolean = false
     }
 
-    private class UdpSession(
-        val key: SessionKey,
-        val uid: Int,
-        val packageName: String?,
-        val appLabel: String,
-        val dstIpStr: String,
-        var domain: String?,
-        val channel: DatagramChannel,
-        var selectionKey: SelectionKey?,
-        val isDns: Boolean,
-        val outboundQueue: ArrayDeque<ByteBuffer> = ArrayDeque(),
-        var lastActivityMs: Long = System.currentTimeMillis()
-    )
-
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
@@ -168,38 +164,35 @@ class TunSessionEngine(
         engineScope.launch {
             runCatching { ensureHttpsProxyStarted() }
         }
-        engineScope.launch {
-            networkDetector.networkContext.drop(1).collect {
-                if (running.get()) {
-                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
-                    selectorRef.get()?.wakeup()
-                }
-            }
-        }
-        engineScope.launch {
-            repository.domainRulesFlow.drop(1).collect {
-                if (running.get()) {
-                    delay(120L)
-                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
-                    selectorRef.get()?.wakeup()
-                }
-            }
-        }
-        engineScope.launch {
-            repository.appRulesFlow.drop(1).collect {
-                if (running.get()) {
-                    delay(120L)
-                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
-                    selectorRef.get()?.wakeup()
-                }
-            }
-        }
+        // Re-route live sessions as soon as anything that can change a verdict changes.
+        requestReevaluationOn(networkDetector.networkContext.drop(1), debounceMs = 0L)
+        requestReevaluationOn(repository.domainRulesFlow.drop(1), debounceMs = 120L)
+        requestReevaluationOn(repository.appRulesFlow.drop(1), debounceMs = 120L)
+        requestReevaluationOn(
+            repository.settingsFlow
+                .map { Triple(it.defaultNewAppAction, it.defaultSystemAppAction, it.globalDomainMode) }
+                .distinctUntilChanged()
+                .drop(1),
+            debounceMs = 120L
+        )
 
         // Periodic log flush (every 2s; fewer wake-ups, and each flush drains the whole backlog)
         engineScope.launch {
             while (running.get()) {
                 kotlinx.coroutines.delay(2000L)
                 flushLogs()
+            }
+        }
+    }
+
+    private fun requestReevaluationOn(trigger: Flow<*>, debounceMs: Long) {
+        engineScope.launch {
+            trigger.collect {
+                if (running.get()) {
+                    if (debounceMs > 0L) delay(debounceMs)
+                    commandQueue.offer(EngineCommand.ReevaluateAllSessions)
+                    selectorRef.get()?.wakeup()
+                }
             }
         }
     }
@@ -214,7 +207,7 @@ class TunSessionEngine(
                 networkDetector = networkDetector,
                 caManager = localCaManager,
                 onDecisionLogged = { uid, pkg, label, dstIp, dstPort, domainOrUrl, allowed, reason, netCtx ->
-                    if (allowed) allowedPackets.incrementAndGet() else blockedPackets.incrementAndGet()
+                    if (allowed) counters.allowedPackets.incrementAndGet() else counters.blockedPackets.incrementAndGet()
                     recordLog(uid, pkg, label, dstIp, dstPort, "HTTPS", domainOrUrl, allowed, reason, netCtx)
                 }
             )
@@ -296,7 +289,6 @@ class TunSessionEngine(
 
     private fun runSelectorLoop(selector: Selector) {
         val tcpSessions = HashMap<SessionKey, TcpSession>()
-        val udpSessions = HashMap<SessionKey, UdpSession>()
         val readBuf = ByteBuffer.allocateDirect(16384)
         var lastReapMs = System.currentTimeMillis()
         var lastStatsPushMs = 0L
@@ -313,26 +305,24 @@ class TunSessionEngine(
                                 PacketParser.PROTO_TCP -> handleOutboundTcp(
                                     cmd.packet, cmd.rawData, selector, tcpSessions
                                 )
-                                PacketParser.PROTO_UDP -> handleOutboundUdp(
-                                    cmd.packet, cmd.rawData, selector, udpSessions
-                                )
+                                PacketParser.PROTO_UDP -> udp.handleOutbound(cmd.packet, cmd.rawData, selector)
                             }
                         }
                         EngineCommand.ReevaluateAllSessions -> {
-                            reevaluateSessions(tcpSessions, udpSessions)
+                            reevaluateSessions(tcpSessions)
                         }
                         EngineCommand.ResumeReads -> {
                             for (session in tcpSessions.values) resumeReadIfPossible(session)
                         }
                         EngineCommand.Stop -> {
-                            closeAllSessions(tcpSessions, udpSessions)
+                            closeAllSessions(tcpSessions)
                             return
                         }
                     }
                 }
 
                 // Wait until I/O or wakeup (5s max timeout for idle reaping when sessions exist)
-                val selectTimeout = if (tcpSessions.isEmpty() && udpSessions.isEmpty()) 0L else 5000L
+                val selectTimeout = if (tcpSessions.isEmpty() && udp.size == 0) 0L else 5000L
                 val readyCount = selector.select(selectTimeout)
 
                 if (!running.get()) break
@@ -346,7 +336,7 @@ class TunSessionEngine(
                         val attachment = key.attachment()
                         when (attachment) {
                             is TcpSession -> handleTcpKey(key, attachment, tcpSessions, readBuf)
-                            is UdpSession -> handleUdpKey(key, attachment, udpSessions, readBuf)
+                            is UdpRelay.Session -> udp.handleKey(key, attachment, readBuf)
                         }
                     }
                 }
@@ -354,7 +344,7 @@ class TunSessionEngine(
                 val now = System.currentTimeMillis()
                 if (now - lastReapMs >= 10_000L) {
                     lastReapMs = now
-                    reapIdleSessions(now, tcpSessions, udpSessions)
+                    reapIdleSessions(now, tcpSessions)
                 }
                 if (now - lastStatsPushMs >= 750L) {
                     lastStatsPushMs = now
@@ -362,17 +352,17 @@ class TunSessionEngine(
                         isRunning = true,
                         isAlwaysOnDetected = isAlwaysOn,
                         activeTcpSessions = tcpSessions.size,
-                        activeUdpSessions = udpSessions.size,
-                        allowedPackets = allowedPackets.get(),
-                        blockedPackets = blockedPackets.get(),
-                        bytesForwarded = bytesForwarded.get()
+                        activeUdpSessions = udp.size,
+                        allowedPackets = counters.allowedPackets.get(),
+                        blockedPackets = counters.blockedPackets.get(),
+                        bytesForwarded = counters.bytesForwarded.get()
                     )
                 }
             }
         } catch (e: Exception) {
             _stats.value = _stats.value.copy(lastError = e.message)
         } finally {
-            closeAllSessions(tcpSessions, udpSessions)
+            closeAllSessions(tcpSessions)
             runCatching { selector.close() }
         }
     }
@@ -430,7 +420,7 @@ class TunSessionEngine(
             val deferForPortInspection = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER && isHttpOrTlsPort
 
             if (eval.verdict == FlowVerdict.BLOCK && !deferForPortInspection) {
-                blockedPackets.incrementAndGet()
+                counters.blockedPackets.incrementAndGet()
                 sendTcpReset(pkt)
                 recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, false, eval.reason, netCtx)
                 return
@@ -481,7 +471,7 @@ class TunSessionEngine(
             tcpSessions[key] = session
 
             if (!deferSni) {
-                allowedPackets.incrementAndGet()
+                counters.allowedPackets.incrementAndGet()
                 recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, true, eval.reason, netCtx)
             }
             return
@@ -504,7 +494,7 @@ class TunSessionEngine(
         if (pkt.payloadLength > 0) {
             // Check sequence number to ignore retransmissions cleanly
             if (existing.ep.acceptPayload(pkt.tcpSeq, pkt.payloadLength)) {
-                bytesForwarded.addAndGet(pkt.payloadLength.toLong())
+                counters.bytesForwarded.addAndGet(pkt.payloadLength.toLong())
 
                 val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
                 existing.outboundQueue.addLast(buf)
@@ -570,7 +560,7 @@ class TunSessionEngine(
                         isTlsTraffic = tlsDetected
                     )
                     if (eval.verdict == FlowVerdict.BLOCK) {
-                        blockedPackets.incrementAndGet()
+                        counters.blockedPackets.incrementAndGet()
                         val logTarget = if (extractedHttpPath != null && existing.domain != null) {
                             "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
                         } else {
@@ -626,7 +616,7 @@ class TunSessionEngine(
                         }
 
                         if (!handedOff) {
-                            blockedPackets.incrementAndGet()
+                            counters.blockedPackets.incrementAndGet()
                             recordLog(
                                 existing.uid, existing.packageName, existing.appLabel,
                                 existing.dstIpStr, pkt.dstPort, "HTTPS", sniHost,
@@ -640,7 +630,7 @@ class TunSessionEngine(
                         return
                     }
 
-                    allowedPackets.incrementAndGet()
+                    counters.allowedPackets.incrementAndGet()
                     val allowLogTarget = if (extractedHttpPath != null && existing.domain != null) {
                         "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
                     } else {
@@ -652,7 +642,7 @@ class TunSessionEngine(
                         true, eval.reason, netCtx
                     )
                 } else {
-                    allowedPackets.incrementAndGet()
+                    counters.allowedPackets.incrementAndGet()
                 }
 
                 val sk = existing.selectionKey
@@ -773,8 +763,8 @@ class TunSessionEngine(
                 } else if (read > 0) {
                     readBuf.flip()
                     val payload = PacketParser.copyFromBuffer(readBuf)
-                    bytesForwarded.addAndGet(read.toLong())
-                    allowedPackets.incrementAndGet()
+                    counters.bytesForwarded.addAndGet(read.toLong())
+                    counters.allowedPackets.incrementAndGet()
 
                     for (segment in session.ep.dataSegments(payload, 0, payload.size)) {
                         enqueueTunWrite(segment)
@@ -789,180 +779,6 @@ class TunSessionEngine(
             }
         } catch (_: Exception) {
             closeTcpSession(session, tcpSessions, sendRst = true)
-        }
-    }
-
-    private fun handleOutboundUdp(
-        pkt: PacketParser.ParsedPacket,
-        rawData: ByteArray,
-        selector: Selector,
-        udpSessions: HashMap<SessionKey, UdpSession>
-    ) {
-        val isDns = pkt.dstPort == 53
-        val key = SessionKey(
-            pkt.ipVersion, PacketParser.PROTO_UDP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort
-        )
-        val existing = udpSessions[key]
-        if (existing == null && udpSessions.size >= MAX_UDP_SESSIONS) return
-
-        val uid = existing?.uid ?: resolveUid(PacketParser.PROTO_UDP, pkt)
-        val pkg = existing?.packageName ?: repository.resolvePackageForUid(uid)
-        val label = existing?.appLabel ?: repository.resolveLabelForUid(uid, pkg)
-        val dstIpStr = existing?.dstIpStr ?: (pkt.dstAddress.hostAddress ?: "")
-        val netCtx = networkDetector.getCurrentContext()
-
-        val domain = if (isDns) {
-            PacketParser.extractDnsQueryDomain(rawData, pkt.payloadOffset, pkt.payloadLength)
-        } else {
-            existing?.domain ?: ipToDomainCache[dstIpStr]
-        }
-
-        // Established non-DNS flows were already vetted when the session was created, and rule
-        // changes are handled by reevaluateSessions(): skip the (allocation-heavy) per-packet
-        // evaluation for them. DNS queries are still evaluated every time.
-        val eval = if (existing != null && !isDns) {
-            null
-        } else {
-            repository.ruleEvaluator.evaluate(
-                packageName = pkg,
-                domain = domain,
-                destinationPort = pkt.dstPort,
-                isTcpSynPhase = false,
-                networkContext = netCtx
-            )
-        }
-
-        // For apps under DOMAIN_FILTER, block QUIC (UDP 443) so HTTP/3 cleanly falls back
-        // to TLS over TCP 443 where exact SNI inspection can verify every domain without leaks.
-        val blockQuicForDomainFilter = eval != null && !isDns && pkt.dstPort == 443 &&
-            eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER
-
-        if (eval != null && (eval.verdict == FlowVerdict.BLOCK || blockQuicForDomainFilter)) {
-            blockedPackets.incrementAndGet()
-            if (isDns) {
-                val refusedPayload = PacketParser.buildDnsRefusedPayload(
-                    rawData, pkt.payloadOffset, pkt.payloadLength, rcode = 5
-                )
-                if (refusedPayload != null) {
-                    val dnsReply = PacketParser.buildUdpPacket(
-                        ipVersion = pkt.ipVersion,
-                        srcIp = pkt.dstIp,
-                        dstIp = pkt.srcIp,
-                        srcPort = pkt.dstPort,
-                        dstPort = pkt.srcPort,
-                        payload = refusedPayload
-                    )
-                    enqueueTunWrite(dnsReply)
-                }
-            }
-            val reason = if (blockQuicForDomainFilter && eval.verdict != FlowVerdict.BLOCK) {
-                "סינון כתובות: העברת QUIC (UDP 443) ל-TLS"
-            } else {
-                eval.reason
-            }
-            recordLog(
-                uid, pkg, label, dstIpStr, pkt.dstPort,
-                if (isDns) "DNS" else "UDP", domain, false, reason, netCtx
-            )
-            return
-        }
-
-        val session = existing ?: run {
-            var openedChannel: DatagramChannel? = null
-            val channel = try {
-                DatagramChannel.open().also { openedChannel = it }.apply {
-                    configureBlocking(false)
-                    if (!vpnService.protect(socket())) throw java.io.IOException("protect() failed")
-                    connect(InetSocketAddress(pkt.dstAddress, pkt.dstPort))
-                }
-            } catch (_: Exception) {
-                runCatching { openedChannel?.close() }
-                return
-            }
-            val newSession = UdpSession(
-                key = key,
-                uid = uid,
-                packageName = pkg,
-                appLabel = label,
-                dstIpStr = dstIpStr,
-                domain = domain,
-                channel = channel,
-                selectionKey = null,
-                isDns = isDns
-            )
-            newSession.selectionKey = channel.register(selector, SelectionKey.OP_READ, newSession)
-            udpSessions[key] = newSession
-            recordLog(
-                uid, pkg, label, dstIpStr, pkt.dstPort,
-                if (isDns) "DNS" else "UDP", domain, true, eval?.reason.orEmpty(), netCtx
-            )
-            newSession
-        }
-
-        session.lastActivityMs = System.currentTimeMillis()
-        if (domain != null) session.domain = domain
-
-        if (pkt.payloadLength > 0) {
-            allowedPackets.incrementAndGet()
-            bytesForwarded.addAndGet(pkt.payloadLength.toLong())
-            val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
-            session.outboundQueue.addLast(buf)
-            val sk = session.selectionKey
-            if (sk != null && sk.isValid) {
-                sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
-            }
-        }
-    }
-
-    private fun handleUdpKey(
-        sk: SelectionKey,
-        session: UdpSession,
-        udpSessions: HashMap<SessionKey, UdpSession>,
-        readBuf: ByteBuffer
-    ) {
-        session.lastActivityMs = System.currentTimeMillis()
-        try {
-            if (sk.isWritable) {
-                while (session.outboundQueue.isNotEmpty()) {
-                    val buf = session.outboundQueue.first()
-                    session.channel.write(buf)
-                    if (buf.hasRemaining()) break
-                    session.outboundQueue.removeFirst()
-                }
-                if (session.outboundQueue.isEmpty()) {
-                    sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
-                }
-            }
-
-            if (sk.isValid && sk.isReadable) {
-                readBuf.clear()
-                val read = session.channel.read(readBuf)
-                if (read > 0) {
-                    readBuf.flip()
-                    val payload = PacketParser.copyFromBuffer(readBuf)
-                    bytesForwarded.addAndGet(read.toLong())
-                    allowedPackets.incrementAndGet()
-
-                    if (session.isDns) {
-                        val mappings = PacketParser.extractDnsResponseMappings(payload, 0, payload.size)
-                        for ((ip, host) in mappings) {
-                            ipToDomainCache[ip] = host
-                        }
-                    }
-
-                    val udpPkt = PacketParser.buildUdpPacket(
-                        ipVersion = session.key.ipVersion,
-                        srcIp = session.key.dstIp,
-                        dstIp = session.key.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        payload = payload
-                    )
-                    enqueueTunWrite(udpPkt)
-                }
-            }
-        } catch (_: Exception) {
-            closeUdpSession(session, udpSessions)
         }
     }
 
@@ -1000,22 +816,9 @@ class TunSessionEngine(
         tcpSessions.remove(session.key)
     }
 
-    private fun closeUdpSession(
-        session: UdpSession,
-        udpSessions: HashMap<SessionKey, UdpSession>
-    ) {
-        session.selectionKey?.cancel()
-        runCatching { session.channel.close() }
-        udpSessions.remove(session.key)
-    }
-
-    private fun reevaluateSessions(
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        udpSessions: HashMap<SessionKey, UdpSession>
-    ) {
+    private fun reevaluateSessions(tcpSessions: HashMap<SessionKey, TcpSession>) {
         val netCtx = networkDetector.getCurrentContext()
-        val tcpToClose = ArrayList<TcpSession>()
-        for (session in tcpSessions.values) {
+        val doomed = tcpSessions.values.filter { session ->
             val eval = repository.ruleEvaluator.evaluate(
                 packageName = session.packageName,
                 domain = session.domain,
@@ -1023,58 +826,28 @@ class TunSessionEngine(
                 isTcpSynPhase = false,
                 networkContext = netCtx
             )
-            if (eval.verdict == FlowVerdict.BLOCK ||
+            eval.verdict == FlowVerdict.BLOCK ||
                 (!session.isMitmSession && eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH)
-            ) {
-                tcpToClose.add(session)
-            }
         }
-        tcpToClose.forEach { closeTcpSession(it, tcpSessions, sendRst = true) }
-
-        val udpToClose = ArrayList<UdpSession>()
-        for (session in udpSessions.values) {
-            val eval = repository.ruleEvaluator.evaluate(
-                packageName = session.packageName,
-                domain = session.domain,
-                destinationPort = session.key.dstPort,
-                isTcpSynPhase = false,
-                networkContext = netCtx
-            )
-            if (eval.verdict == FlowVerdict.BLOCK) {
-                udpToClose.add(session)
-            }
-        }
-        udpToClose.forEach { closeUdpSession(it, udpSessions) }
+        doomed.forEach { closeTcpSession(it, tcpSessions, sendRst = true) }
+        udp.reevaluate(netCtx)
     }
 
-    private fun reapIdleSessions(
-        now: Long,
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        udpSessions: HashMap<SessionKey, UdpSession>
-    ) {
-        val expiredTcp = tcpSessions.values.filter { session ->
+    private fun reapIdleSessions(now: Long, tcpSessions: HashMap<SessionKey, TcpSession>) {
+        tcpSessions.values.filter { session ->
             val timeout = when (session.state) {
                 TcpState.CONNECTING, TcpState.MITM_CONNECTING -> 20_000L
                 TcpState.CLIENT_FIN, TcpState.SERVER_FIN -> 25_000L
                 else -> 120_000L
             }
             now - session.lastActivityMs > timeout
-        }
-        expiredTcp.forEach { closeTcpSession(it, tcpSessions, sendRst = false) }
-
-        val expiredUdp = udpSessions.values.filter { session ->
-            val timeout = if (session.isDns) 15_000L else 60_000L
-            now - session.lastActivityMs > timeout
-        }
-        expiredUdp.forEach { closeUdpSession(it, udpSessions) }
+        }.forEach { closeTcpSession(it, tcpSessions, sendRst = false) }
+        udp.reap(now)
     }
 
-    private fun closeAllSessions(
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        udpSessions: HashMap<SessionKey, UdpSession>
-    ) {
+    private fun closeAllSessions(tcpSessions: HashMap<SessionKey, TcpSession>) {
         tcpSessions.values.toList().forEach { closeTcpSession(it, tcpSessions, sendRst = false) }
-        udpSessions.values.toList().forEach { closeUdpSession(it, udpSessions) }
+        udp.closeAll()
     }
 
     private fun recordLog(
@@ -1095,7 +868,6 @@ class TunSessionEngine(
     private companion object {
         // Each session holds a socket FD; cap them so a flood of connections cannot exhaust the process FD limit.
         const val MAX_TCP_SESSIONS = 512
-        const val MAX_UDP_SESSIONS = 192
         const val MAX_PENDING_INBOUND = 4096
     }
 }
