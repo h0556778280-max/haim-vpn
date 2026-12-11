@@ -27,13 +27,40 @@ data class EvaluationResult(
     val reason: String
 )
 
+/**
+ * Enabled domain rules of one owner (one app, or the global list), pre-sorted by kind once per snapshot so
+ * the per-flow decision does no filtering.
+ */
+class DomainRuleBuckets(rules: List<DomainRuleEntity>) {
+    val hostBlacklist = ArrayList<DomainRuleEntity>()
+    val pathBlacklist = ArrayList<DomainRuleEntity>()
+    val hostWhitelist = ArrayList<DomainRuleEntity>()
+    val pathWhitelist = ArrayList<DomainRuleEntity>()
+
+    init {
+        for (r in rules) {
+            val isPath = !r.pathPattern.isNullOrBlank()
+            when {
+                r.listType == DomainListType.BLACKLIST && !isPath -> hostBlacklist.add(r)
+                r.listType == DomainListType.BLACKLIST -> pathBlacklist.add(r)
+                !isPath -> hostWhitelist.add(r)
+                else -> pathWhitelist.add(r)
+            }
+        }
+    }
+
+    companion object {
+        val EMPTY = DomainRuleBuckets(emptyList())
+    }
+}
+
 data class RuleSnapshot(
     val ownPackageName: String,
     val settings: FirewallSettings = FirewallSettings(),
     val appRules: Map<String, AppRuleEntity> = emptyMap(),
     val systemPackages: Set<String> = emptySet(),
-    val globalDomainRules: List<DomainRuleEntity> = emptyList(),
-    val perAppDomainRules: Map<String, List<DomainRuleEntity>> = emptyMap()
+    val globalDomainRules: DomainRuleBuckets = DomainRuleBuckets.EMPTY,
+    val perAppDomainRules: Map<String, DomainRuleBuckets> = emptyMap()
 )
 
 class RuleEvaluator(private val ownPackageName: String) {
@@ -59,21 +86,9 @@ class RuleEvaluator(private val ownPackageName: String) {
         systemPackages: Set<String> = emptySet()
     ) {
         val appMap = HashMap<String, AppRuleEntity>(appRules.size)
-        for (rule in appRules) {
-            appMap[rule.packageName] = rule
-        }
+        for (rule in appRules) appMap[rule.packageName] = rule
 
-        val globalDomains = ArrayList<DomainRuleEntity>()
-        val perAppDomains = HashMap<String, MutableList<DomainRuleEntity>>()
-        for (rule in domainRules) {
-            if (!rule.enabled) continue
-            val pkg = rule.packageName
-            if (pkg.isNullOrBlank()) {
-                globalDomains.add(rule)
-            } else {
-                perAppDomains.getOrPut(pkg) { ArrayList() }.add(rule)
-            }
-        }
+        val (perApp, global) = domainRules.filter { it.enabled }.partition { !it.packageName.isNullOrBlank() }
 
         snapshotRef.set(
             RuleSnapshot(
@@ -81,14 +96,19 @@ class RuleEvaluator(private val ownPackageName: String) {
                 settings = settings,
                 appRules = appMap,
                 systemPackages = systemPackages,
-                globalDomainRules = globalDomains,
-                perAppDomainRules = perAppDomains
+                globalDomainRules = DomainRuleBuckets(global),
+                perAppDomainRules = perApp.groupBy { it.packageName!! }.mapValues { DomainRuleBuckets(it.value) }
             )
         )
     }
 
     fun getCurrentSettings(): FirewallSettings = snapshotRef.get().settings
 
+    // ------------------------------------------------------------------------------------------
+    // App-level decision
+    // ------------------------------------------------------------------------------------------
+
+    /** Priority: provider (NetFree/Etrog) > transport (Wi-Fi/Cellular) > app default > global fallback. */
     fun resolveEffectiveAppAction(
         packageName: String?,
         networkContext: NetworkContext
@@ -97,73 +117,55 @@ class RuleEvaluator(private val ownPackageName: String) {
         if (packageName == snap.ownPackageName) {
             return AppRuleAction.ALLOW to DomainFilterMode.BLACKLIST_ONLY
         }
-        if (packageName != null && quarantinedPackages.contains(packageName)) {
+        if (packageName != null && packageName in quarantinedPackages) {
             return AppRuleAction.BLOCK to DomainFilterMode.WHITELIST_ONLY
         }
 
-        val isSystem = packageName != null && (
-            packageName in snap.systemPackages || packageName.startsWith("uid:")
-        )
-        val fallbackAction = if (isSystem) {
-            snap.settings.defaultSystemAppAction
-        } else {
-            snap.settings.defaultNewAppAction
-        }
-        val resolvedFallback = if (fallbackAction == AppRuleAction.INHERIT) AppRuleAction.BLOCK else fallbackAction
+        val isSystem = packageName != null && (packageName in snap.systemPackages || packageName.startsWith("uid:"))
+        val fallback = (if (isSystem) snap.settings.defaultSystemAppAction else snap.settings.defaultNewAppAction)
+            .concrete()
 
-        val rule = if (packageName != null) snap.appRules[packageName] else null
-        if (rule == null) {
-            return resolvedFallback to snap.settings.globalDomainMode
-        }
+        val rule = packageName?.let { snap.appRules[it] }
+            ?: return fallback to snap.settings.globalDomainMode
 
-        val effectiveMode = if (rule.domainFilterMode == DomainFilterMode.USE_GLOBAL) {
+        val mode = if (rule.domainFilterMode == DomainFilterMode.USE_GLOBAL) {
             snap.settings.globalDomainMode
         } else {
             rule.domainFilterMode
         }
 
-        // Priority 1: Detected filter provider (NetFree / Etrog)
-        val providerOverride = when (networkContext.provider) {
+        val providerAction = when (networkContext.provider) {
             FilterProvider.NETFREE -> rule.netfreeAction
             FilterProvider.ETROG -> rule.etrogAction
             else -> AppRuleAction.INHERIT
         }
-        if (providerOverride != AppRuleAction.INHERIT) {
-            return providerOverride to effectiveMode
-        }
+        if (providerAction != AppRuleAction.INHERIT) return providerAction to mode
 
-        // Priority 2: Network transport (Wi-Fi / Cellular)
-        val transportOverride = when (networkContext.transport) {
+        val transportAction = when (networkContext.transport) {
             NetworkTransport.WIFI -> rule.wifiAction
             NetworkTransport.CELLULAR -> rule.cellularAction
             else -> AppRuleAction.INHERIT
         }
-        if (transportOverride != AppRuleAction.INHERIT) {
-            return transportOverride to effectiveMode
-        }
+        if (transportAction != AppRuleAction.INHERIT) return transportAction to mode
 
-        // Priority 3: App default -> Global/System fallback
-        val baseAction = if (rule.defaultAction != AppRuleAction.INHERIT) {
-            rule.defaultAction
-        } else {
-            resolvedFallback
-        }
-        return baseAction to effectiveMode
+        val base = if (rule.defaultAction != AppRuleAction.INHERIT) rule.defaultAction else fallback
+        return base to mode
     }
+
+    private fun AppRuleAction.concrete() = if (this == AppRuleAction.INHERIT) AppRuleAction.BLOCK else this
+
+    // ------------------------------------------------------------------------------------------
+    // Domain-level decision
+    // ------------------------------------------------------------------------------------------
 
     /**
      * True when the host has at least one enabled path rule for this app (so its traffic may need content inspection).
      * Hosts with only host-level rules, or no rules, never need decryption.
      */
     fun hostHasPathRule(packageName: String?, domain: String?, networkContext: NetworkContext): Boolean {
-        val normalized = domain?.let { normalizeDomain(it) }?.takeIf { it.isNotEmpty() } ?: return false
-        val snap = snapshotRef.get()
-        val appSpecific = if (packageName != null) snap.perAppDomainRules[packageName].orEmpty() else emptyList()
-        return (appSpecific + snap.globalDomainRules).any {
-            !it.pathPattern.isNullOrBlank() &&
-                scopeMatches(it.scope, networkContext) &&
-                domainMatches(normalized, it.pattern, it.matchMode)
-        }
+        val host = domain?.let { normalizeDomain(it) }?.takeIf { it.isNotEmpty() } ?: return false
+        val view = RuleView(snapshotRef.get(), packageName, networkContext)
+        return view.anyHostMatch(host) { it.pathBlacklist } || view.anyHostMatch(host) { it.pathWhitelist }
     }
 
     fun evaluate(
@@ -180,214 +182,133 @@ class RuleEvaluator(private val ownPackageName: String) {
          */
         isTlsTraffic: Boolean? = null
     ): EvaluationResult {
-        val snap = snapshotRef.get()
-        val tlsInspectable = isTlsTraffic ?: (destinationPort == 443)
-        val (effectiveAction, domainMode) = resolveEffectiveAppAction(packageName, networkContext)
-
-        when (effectiveAction) {
-            AppRuleAction.ALLOW, AppRuleAction.INHERIT -> {
-                return EvaluationResult(
-                    verdict = FlowVerdict.ALLOW,
-                    effectiveAppAction = AppRuleAction.ALLOW,
-                    reason = buildContextReason("מורשה", networkContext)
-                )
-            }
-            AppRuleAction.BLOCK -> {
-                return EvaluationResult(
-                    verdict = FlowVerdict.BLOCK,
-                    effectiveAppAction = AppRuleAction.BLOCK,
-                    reason = buildContextReason("אפליקציה חסומה", networkContext)
-                )
-            }
-            AppRuleAction.DOMAIN_FILTER -> {
-                val normalizedDomain = domain?.let { normalizeDomain(it) }?.takeIf { it.isNotEmpty() }
-
-                if (normalizedDomain == null) {
-                    if (isTcpSynPhase) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.DEFER_FOR_SNI,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "ממתין לזיהוי כתובת (SNI/Host)"
-                        )
-                    }
-                    return if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
-                        EvaluationResult(
-                            verdict = FlowVerdict.BLOCK,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "נחסם: כתובת לא מזוהה ברשימה לבנה"
-                        )
-                    } else {
-                        EvaluationResult(
-                            verdict = FlowVerdict.ALLOW,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "מותר (לא ברשימה שחורה)"
-                        )
-                    }
-                }
-
-                // Evaluate applicable domain rules (per-app + global) matching current network scope
-                val appSpecific = if (packageName != null) snap.perAppDomainRules[packageName].orEmpty() else emptyList()
-                val allApplicable = (appSpecific + snap.globalDomainRules).filter {
-                    scopeMatches(it.scope, networkContext)
-                }
-
-                val hostBlacklist = allApplicable.filter {
-                    it.listType == DomainListType.BLACKLIST && it.pathPattern.isNullOrBlank()
-                }
-                val matchedHostBlacklist = hostBlacklist.firstOrNull {
-                    domainMatches(normalizedDomain, it.pattern, it.matchMode)
-                }
-                if (matchedHostBlacklist != null) {
-                    return EvaluationResult(
-                        verdict = FlowVerdict.BLOCK,
-                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "רשימה שחורה (${matchedHostBlacklist.pattern})"
-                    )
-                }
-
-                val pathBlacklist = allApplicable.filter {
-                    it.listType == DomainListType.BLACKLIST && !it.pathPattern.isNullOrBlank()
-                }
-                val hostWhitelist = allApplicable.filter {
-                    it.listType == DomainListType.WHITELIST && it.pathPattern.isNullOrBlank()
-                }
-                val pathWhitelist = allApplicable.filter {
-                    it.listType == DomainListType.WHITELIST && !it.pathPattern.isNullOrBlank()
-                }
-
-                // When the exact HTTP request path is already known (decrypted HTTPS or plaintext HTTP):
-                if (path != null) {
-                    val matchedPathBlacklist = pathBlacklist.firstOrNull {
-                        domainMatches(normalizedDomain, it.pattern, it.matchMode) &&
-                            pathMatches(path, it.pathPattern!!, it.includeSubpaths)
-                    }
-                    if (matchedPathBlacklist != null) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.BLOCK,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "רשימה שחורה (${formatRulePattern(matchedPathBlacklist)})"
-                        )
-                    }
-
-                    if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
-                        val matchedPathWhitelist = pathWhitelist.firstOrNull {
-                            domainMatches(normalizedDomain, it.pattern, it.matchMode) &&
-                                pathMatches(path, it.pathPattern!!, it.includeSubpaths)
-                        }
-                        val matchedHostWhitelist = if (matchedPathWhitelist == null) {
-                            hostWhitelist.firstOrNull { domainMatches(normalizedDomain, it.pattern, it.matchMode) }
-                        } else null
-
-                        val allowedRule = matchedPathWhitelist ?: matchedHostWhitelist
-                        return if (allowedRule != null) {
-                            EvaluationResult(
-                                verdict = FlowVerdict.ALLOW,
-                                effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                                reason = "רשימה לבנה (${formatRulePattern(allowedRule)})"
-                            )
-                        } else {
-                            EvaluationResult(
-                                verdict = FlowVerdict.BLOCK,
-                                effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                                reason = "לא ברשימה הלבנה ($normalizedDomain${normalizeRequestPath(path)})"
-                            )
-                        }
-                    }
-
-                    return EvaluationResult(
-                        verdict = FlowVerdict.ALLOW,
-                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "מותר ($normalizedDomain${normalizeRequestPath(path)})"
-                    )
-                }
-
-                // Path is NOT yet known (DNS or TLS SNI stage).
-                // Trigger selective HTTPS decryption ONLY when a path rule makes this host ambiguous!
-                val anyMatchingPathBlacklist = pathBlacklist.any {
-                    domainMatches(normalizedDomain, it.pattern, it.matchMode)
-                }
-
-                if (domainMode == DomainFilterMode.WHITELIST_ONLY) {
-                    val matchedHostWhitelist = hostWhitelist.firstOrNull {
-                        domainMatches(normalizedDomain, it.pattern, it.matchMode)
-                    }
-                    val anyMatchingPathWhitelist = pathWhitelist.any {
-                        domainMatches(normalizedDomain, it.pattern, it.matchMode)
-                    }
-
-                    if (matchedHostWhitelist == null && !anyMatchingPathWhitelist) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.BLOCK,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "לא ברשימה הלבנה ($normalizedDomain)"
-                        )
-                    }
-
-                    val needsPathCheck = anyMatchingPathBlacklist ||
-                        (matchedHostWhitelist == null && anyMatchingPathWhitelist)
-
-                    // Path rule applies but the payload is neither decryptable TLS nor a parsed HTTP request:
-                    // the path can never be verified, so the whole host is blocked (never fail-open).
-                    if (needsPathCheck && !isTcpSynPhase && isTlsTraffic == false) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.BLOCK,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "נחסם: לא ניתן לפענח לבדיקת נתיב ($normalizedDomain)"
-                        )
-                    }
-
-                    val needsTlsPathInspection = !isTcpSynPhase && tlsInspectable && needsPathCheck
-
-                    if (needsTlsPathInspection) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.INSPECT_HTTPS_PATH,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "פענוח ממוקד לבדיקת נתיב ($normalizedDomain)"
-                        )
-                    }
-
-                    if (matchedHostWhitelist != null && !anyMatchingPathBlacklist) {
-                        return EvaluationResult(
-                            verdict = FlowVerdict.ALLOW,
-                            effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                            reason = "רשימה לבנה (${matchedHostWhitelist.pattern})"
-                        )
-                    }
-
-                    // Allow DNS/HTTP resolution for a host with path whitelist so TLS/HTTP path stage can decide
-                    return EvaluationResult(
-                        verdict = FlowVerdict.ALLOW,
-                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "רשימה לבנה לפי נתיב ($normalizedDomain)"
-                    )
-                }
-
-                // BLACKLIST_ONLY mode: only decrypt TLS on 443 if this specific host has a path blacklist rule
-                if (anyMatchingPathBlacklist && !isTcpSynPhase && isTlsTraffic == false) {
-                    return EvaluationResult(
-                        verdict = FlowVerdict.BLOCK,
-                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "נחסם: לא ניתן לפענח לבדיקת נתיב ($normalizedDomain)"
-                    )
-                }
-                if (!isTcpSynPhase && tlsInspectable && anyMatchingPathBlacklist) {
-                    return EvaluationResult(
-                        verdict = FlowVerdict.INSPECT_HTTPS_PATH,
-                        effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                        reason = "פענוח ממוקד לבדיקת נתיב ($normalizedDomain)"
-                    )
-                }
-
-                return EvaluationResult(
-                    verdict = FlowVerdict.ALLOW,
-                    effectiveAppAction = AppRuleAction.DOMAIN_FILTER,
-                    reason = "מותר ($normalizedDomain)"
-                )
-            }
+        val (action, mode) = resolveEffectiveAppAction(packageName, networkContext)
+        return when (action) {
+            AppRuleAction.ALLOW, AppRuleAction.INHERIT -> EvaluationResult(
+                FlowVerdict.ALLOW, AppRuleAction.ALLOW, contextReason("מורשה", networkContext)
+            )
+            AppRuleAction.BLOCK -> EvaluationResult(
+                FlowVerdict.BLOCK, AppRuleAction.BLOCK, contextReason("אפליקציה חסומה", networkContext)
+            )
+            AppRuleAction.DOMAIN_FILTER -> evaluateDomainFilter(
+                view = RuleView(snapshotRef.get(), packageName, networkContext),
+                whitelistOnly = mode == DomainFilterMode.WHITELIST_ONLY,
+                domain = domain?.let { normalizeDomain(it) }?.takeIf { it.isNotEmpty() },
+                isTcpSynPhase = isTcpSynPhase,
+                path = path,
+                isTlsTraffic = isTlsTraffic,
+                tlsInspectable = isTlsTraffic ?: (destinationPort == 443)
+            )
         }
     }
 
-    private fun buildContextReason(prefix: String, context: NetworkContext): String {
+    /** The app's own rules followed by the global ones, restricted to the current network scope. */
+    private class RuleView(snap: RuleSnapshot, packageName: String?, private val net: NetworkContext) {
+        private val own: DomainRuleBuckets =
+            packageName?.let { snap.perAppDomainRules[it] } ?: DomainRuleBuckets.EMPTY
+        private val global: DomainRuleBuckets = snap.globalDomainRules
+
+        private fun first(
+            pick: (DomainRuleBuckets) -> List<DomainRuleEntity>,
+            test: (DomainRuleEntity) -> Boolean
+        ): DomainRuleEntity? {
+            for (r in pick(own)) if (scopeMatches(r.scope, net) && test(r)) return r
+            for (r in pick(global)) if (scopeMatches(r.scope, net) && test(r)) return r
+            return null
+        }
+
+        fun firstHostMatch(host: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
+            first(pick) { domainMatches(host, it.pattern, it.matchMode) }
+
+        fun anyHostMatch(host: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
+            firstHostMatch(host, pick) != null
+
+        fun firstPathMatch(host: String, path: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
+            first(pick) {
+                domainMatches(host, it.pattern, it.matchMode) &&
+                    pathMatches(path, it.pathPattern!!, it.includeSubpaths)
+            }
+    }
+
+    private fun filterResult(verdict: FlowVerdict, reason: String) =
+        EvaluationResult(verdict, AppRuleAction.DOMAIN_FILTER, reason)
+
+    private fun evaluateDomainFilter(
+        view: RuleView,
+        whitelistOnly: Boolean,
+        domain: String?,
+        isTcpSynPhase: Boolean,
+        path: String?,
+        isTlsTraffic: Boolean?,
+        tlsInspectable: Boolean
+    ): EvaluationResult {
+        // No host known yet.
+        if (domain == null) {
+            if (isTcpSynPhase) return filterResult(FlowVerdict.DEFER_FOR_SNI, "ממתין לזיהוי כתובת (SNI/Host)")
+            return if (whitelistOnly) {
+                filterResult(FlowVerdict.BLOCK, "נחסם: כתובת לא מזוהה ברשימה לבנה")
+            } else {
+                filterResult(FlowVerdict.ALLOW, "מותר (לא ברשימה שחורה)")
+            }
+        }
+
+        // A host-level blacklist entry always wins.
+        view.firstHostMatch(domain) { it.hostBlacklist }?.let {
+            return filterResult(FlowVerdict.BLOCK, "רשימה שחורה (${it.pattern})")
+        }
+
+        // The exact request path is known (decrypted HTTPS or plaintext HTTP).
+        if (path != null) {
+            view.firstPathMatch(domain, path) { it.pathBlacklist }?.let {
+                return filterResult(FlowVerdict.BLOCK, "רשימה שחורה (${formatRulePattern(it)})")
+            }
+            val shownPath = normalizeRequestPath(path)
+            if (!whitelistOnly) return filterResult(FlowVerdict.ALLOW, "מותר ($domain$shownPath)")
+
+            val allowed = view.firstPathMatch(domain, path) { it.pathWhitelist }
+                ?: view.firstHostMatch(domain) { it.hostWhitelist }
+            return if (allowed != null) {
+                filterResult(FlowVerdict.ALLOW, "רשימה לבנה (${formatRulePattern(allowed)})")
+            } else {
+                filterResult(FlowVerdict.BLOCK, "לא ברשימה הלבנה ($domain$shownPath)")
+            }
+        }
+
+        // Path unknown (DNS or TLS SNI stage). Decrypt only when a path rule makes this host ambiguous.
+        val pathBlacklisted = view.anyHostMatch(domain) { it.pathBlacklist }
+        val cannotVerifyPath = !isTcpSynPhase && isTlsTraffic == false
+        val unverifiable = "נחסם: לא ניתן לפענח לבדיקת נתיב ($domain)"
+        val inspect = "פענוח ממוקד לבדיקת נתיב ($domain)"
+
+        if (!whitelistOnly) {
+            if (pathBlacklisted && cannotVerifyPath) return filterResult(FlowVerdict.BLOCK, unverifiable)
+            if (pathBlacklisted && !isTcpSynPhase && tlsInspectable) {
+                return filterResult(FlowVerdict.INSPECT_HTTPS_PATH, inspect)
+            }
+            return filterResult(FlowVerdict.ALLOW, "מותר ($domain)")
+        }
+
+        val hostWhitelisted = view.firstHostMatch(domain) { it.hostWhitelist }
+        val pathWhitelisted = view.anyHostMatch(domain) { it.pathWhitelist }
+        if (hostWhitelisted == null && !pathWhitelisted) {
+            return filterResult(FlowVerdict.BLOCK, "לא ברשימה הלבנה ($domain)")
+        }
+
+        // A path rule applies but the payload can never be verified: block the whole host (never fail-open).
+        val needsPathCheck = pathBlacklisted || (hostWhitelisted == null && pathWhitelisted)
+        if (needsPathCheck && cannotVerifyPath) return filterResult(FlowVerdict.BLOCK, unverifiable)
+        if (needsPathCheck && !isTcpSynPhase && tlsInspectable) {
+            return filterResult(FlowVerdict.INSPECT_HTTPS_PATH, inspect)
+        }
+
+        if (hostWhitelisted != null && !pathBlacklisted) {
+            return filterResult(FlowVerdict.ALLOW, "רשימה לבנה (${hostWhitelisted.pattern})")
+        }
+        // Let DNS/HTTP resolution through for a path-whitelisted host so the path stage can decide.
+        return filterResult(FlowVerdict.ALLOW, "רשימה לבנה לפי נתיב ($domain)")
+    }
+
+    private fun contextReason(prefix: String, context: NetworkContext): String {
         val tag = when (context.provider) {
             FilterProvider.NETFREE -> "נטפרי"
             FilterProvider.ETROG -> "אתרוג"
@@ -402,119 +323,26 @@ class RuleEvaluator(private val ownPackageName: String) {
     }
 
     companion object {
-        fun scopeMatches(scope: ConditionScope, context: NetworkContext): Boolean = when (scope) {
-            ConditionScope.ALWAYS -> true
-            ConditionScope.WIFI_ONLY -> context.transport == NetworkTransport.WIFI
-            ConditionScope.CELLULAR_ONLY -> context.transport == NetworkTransport.CELLULAR
-            ConditionScope.NETFREE_ONLY -> context.provider == FilterProvider.NETFREE
-            ConditionScope.ETROG_ONLY -> context.provider == FilterProvider.ETROG
-        }
+        fun scopeMatches(scope: ConditionScope, context: NetworkContext) =
+            DomainMatching.scopeMatches(scope, context)
 
-        fun normalizeDomain(raw: String): String {
-            var s = raw.trim().lowercase()
-            val schemeIdx = s.indexOf("://")
-            if (schemeIdx >= 0) {
-                s = s.substring(schemeIdx + 3)
-            }
-            val slashIdx = s.indexOf('/')
-            if (slashIdx >= 0) {
-                s = s.substring(0, slashIdx)
-            }
-            val queryIdx = s.indexOf('?')
-            if (queryIdx >= 0) {
-                s = s.substring(0, queryIdx)
-            }
-            val colonIdx = s.indexOf(':')
-            if (colonIdx >= 0) {
-                s = s.substring(0, colonIdx)
-            }
-            return s.trimEnd('.')
-        }
+        fun normalizeDomain(raw: String) = DomainMatching.normalizeDomain(raw)
 
-        fun normalizePathPattern(rawPath: String?): String? {
-            if (rawPath.isNullOrBlank()) return null
-            var p = rawPath.trim()
-            val hashIdx = p.indexOf('#')
-            if (hashIdx >= 0) p = p.substring(0, hashIdx)
-            val queryIdx = p.indexOf('?')
-            if (queryIdx >= 0) p = p.substring(0, queryIdx)
-            p = p.trim()
-            if (p.isEmpty() || p == "/") return null
-            if (!p.startsWith('/')) p = "/$p"
-            while (p.length > 1 && p.endsWith('/')) {
-                p = p.dropLast(1)
-            }
-            return p
-        }
+        fun normalizePathPattern(rawPath: String?) = DomainMatching.normalizePathPattern(rawPath)
 
-        fun parseDomainAndPath(rawInput: String): Pair<String, String?>? {
-            var trimmed = rawInput.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) return null
-            val schemeIdx = trimmed.indexOf("://")
-            if (schemeIdx >= 0) {
-                trimmed = trimmed.substring(schemeIdx + 3)
-            }
-            val slashIdx = trimmed.indexOf('/')
-            val hostPart = if (slashIdx >= 0) trimmed.substring(0, slashIdx) else trimmed
-            val rawPathPart = if (slashIdx >= 0) trimmed.substring(slashIdx) else null
-            val host = normalizeDomain(hostPart)
-            if (host.isEmpty()) return null
-            val path = normalizePathPattern(rawPathPart)
-            return host to path
-        }
+        fun parseDomainAndPath(rawInput: String) = DomainMatching.parseDomainAndPath(rawInput)
 
-        fun normalizeRequestPath(rawRequestPath: String): String {
-            var p = rawRequestPath.trim()
-            val hashIdx = p.indexOf('#')
-            if (hashIdx >= 0) p = p.substring(0, hashIdx)
-            val queryIdx = p.indexOf('?')
-            if (queryIdx >= 0) p = p.substring(0, queryIdx)
-            if (p.isEmpty()) return "/"
-            if (!p.startsWith('/')) p = "/$p"
-            while (p.length > 1 && p.endsWith('/')) {
-                p = p.dropLast(1)
-            }
-            return p
-        }
+        fun normalizeRequestPath(rawRequestPath: String) = DomainMatching.normalizeRequestPath(rawRequestPath)
 
-        fun pathMatches(
-            rawRequestPath: String,
-            rawRulePath: String,
-            includeSubpaths: Boolean
-        ): Boolean {
-            val cleanRule = normalizePathPattern(rawRulePath) ?: return true
-            val cleanReq = normalizeRequestPath(rawRequestPath)
-            if (cleanReq.equals(cleanRule, ignoreCase = true)) return true
-            if (includeSubpaths) {
-                return cleanReq.startsWith("$cleanRule/", ignoreCase = true)
-            }
-            return false
-        }
+        fun pathMatches(rawRequestPath: String, rawRulePath: String, includeSubpaths: Boolean) =
+            DomainMatching.pathMatches(rawRequestPath, rawRulePath, includeSubpaths)
 
-        fun formatRulePattern(rule: DomainRuleEntity): String {
-            return if (!rule.pathPattern.isNullOrBlank()) {
-                "${rule.pattern}${rule.pathPattern}"
-            } else {
-                rule.pattern
-            }
-        }
+        fun formatRulePattern(rule: DomainRuleEntity) = DomainMatching.formatRulePattern(rule)
 
         fun domainMatches(
             host: String,
             rawPattern: String,
             matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE
-        ): Boolean {
-            val pattern = normalizeDomain(rawPattern)
-            if (pattern.isEmpty() || host.isEmpty()) return false
-            return if (pattern.startsWith("*.")) {
-                val base = pattern.removePrefix("*.")
-                host == base || host.endsWith(".$base")
-            } else {
-                when (matchMode) {
-                    DomainMatchMode.FLEXIBLE -> host == pattern || host.endsWith(".$pattern")
-                    DomainMatchMode.EXACT -> host == pattern
-                }
-            }
-        }
+        ) = DomainMatching.domainMatches(host, rawPattern, matchMode)
     }
 }

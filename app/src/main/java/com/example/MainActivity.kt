@@ -2,14 +2,10 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.pm.PackageManager
-import android.database.ContentObserver
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -48,14 +44,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,22 +60,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.example.ipc.FirewallIpcContract
 import com.example.ui.theme.NetWallTheme
 import com.example.vpn.FirewallVpnService
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-
-private data class VpnUiStatus(
-    val isRunning: Boolean = false,
-    val lastError: String? = null
-)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,45 +79,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private suspend fun fetchVpnUiStatus(context: Context): VpnUiStatus = withContext(Dispatchers.IO) {
-    runCatching {
-        val resolver = context.contentResolver
-        val client = resolver.acquireUnstableContentProviderClient(FirewallIpcContract.AUTHORITY)
-        val cursor = if (client != null) {
-            try {
-                client.query(FirewallIpcContract.URI_STATUS, null, null, null, null)
-            } finally {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    client.close()
-                } else {
-                    @Suppress("DEPRECATION")
-                    client.release()
-                }
-            }
-        } else {
-            resolver.query(FirewallIpcContract.URI_STATUS, null, null, null, null)
-        }
-        cursor?.use { c ->
-            if (c.moveToFirst()) {
-                val runIdx = c.getColumnIndex("vpn_running")
-                val errIdx = c.getColumnIndex("last_error")
-                val running = runIdx >= 0 && c.getInt(runIdx) == 1
-                val lastErr = if (errIdx >= 0) c.getString(errIdx) else null
-                return@runCatching VpnUiStatus(isRunning = running, lastError = lastErr)
-            }
-        }
-        VpnUiStatus()
-    }.getOrDefault(VpnUiStatus())
-}
-
 @Composable
 private fun VpnActivatorScreen() {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    var vpnStatus by remember { mutableStateOf(VpnUiStatus()) }
-    var refreshTrigger by remember { mutableIntStateOf(0) }
+    val statusState = rememberVpnStatus()
+    val vpnStatus by statusState.status
     val vpnActive = vpnStatus.isRunning
 
     val accentColor by animateColorAsState(
@@ -146,49 +93,12 @@ private fun VpnActivatorScreen() {
         label = "vpnAccent"
     )
 
-    // Observe status from the main engine process via ContentProvider so :ui stays isolated
-    DisposableEffect(context, lifecycleOwner) {
-        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                refreshTrigger++
-            }
-        }
-        runCatching {
-            context.contentResolver.registerContentObserver(
-                FirewallIpcContract.URI_STATUS,
-                true,
-                observer
-            )
-        }
-        val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                refreshTrigger++
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        onDispose {
-            runCatching { context.contentResolver.unregisterContentObserver(observer) }
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-        }
-    }
-
-    LaunchedEffect(refreshTrigger) {
-        vpnStatus = fetchVpnUiStatus(context)
-    }
-
-    // Light foreground fallback poll while screen is open so notification-bar toggles reflect smoothly
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            vpnStatus = fetchVpnUiStatus(context)
-            delay(5000L)
-        }
-    }
-
+    // Right after a toggle the service needs a moment: a few quick re-reads make the button flip smoothly.
     val scheduleBurstRefresh: () -> Unit = {
         scope.launch {
             repeat(4) {
                 delay(200L)
-                vpnStatus = fetchVpnUiStatus(context)
+                statusState.refreshNow()
             }
         }
     }

@@ -20,21 +20,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URL
 import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 
 class NetworkDetector(
     private val context: Context,
@@ -256,7 +246,8 @@ class NetworkDetector(
     ) {
         probeJob?.cancel()
         probeJob = scope.launch {
-            val result = executeDetectionProbe(network, linkProps, settings)
+            val transport = SocketProbeTransport(network, socketProtectorRef.get())
+            val result = ProviderProbe.detect(linkProps?.domains, settings, transport)
             // Drop stale results: probe cancelled, or the active network changed while it ran.
             if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
             // Only apply if manual override wasn't enabled during probe
@@ -271,150 +262,6 @@ class NetworkDetector(
         }
     }
 
-    private fun executeDetectionProbe(
-        network: Network,
-        linkProps: LinkProperties?,
-        settings: FirewallSettings
-    ): Pair<FilterProvider, String> {
-        val keywords = settings.etrogKeywords
-            .split(',', ';')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-
-        // Step 1: Passive DNS / Search-domain metadata check
-        val domainHint = linkProps?.domains?.lowercase().orEmpty()
-        if (keywords.any { domainHint.contains(it) }) {
-            return FilterProvider.ETROG to "זוהה לפי סיומת DNS ($domainHint)"
-        }
-        if (domainHint.contains("netfree")) {
-            return FilterProvider.NETFREE to "זוהה לפי סיומת DNS ($domainHint)"
-        }
-
-        // Step 2: Active NetFree probe (protected socket / bound to physical network)
-        val netfreeProbe = checkNetFreeEndpoint(network, settings.netfreeProbeUrl)
-        if (netfreeProbe != null) {
-            return FilterProvider.NETFREE to netfreeProbe
-        }
-
-        // Step 3: TLS Certificate Issuer inspection on standard HTTPS host (detects NetFree or Etrog SSL filtering)
-        val certIssuer = inspectTlsIssuer(network, "www.google.com", 443)
-        if (certIssuer != null) {
-            val lowerIssuer = certIssuer.lowercase()
-            if (lowerIssuer.contains("netfree")) {
-                return FilterProvider.NETFREE to "זוהתה תעודת SSL של נטפרי"
-            }
-            if (keywords.any { lowerIssuer.contains(it) }) {
-                return FilterProvider.ETROG to "זוהתה תעודת SSL של אתרוג/רימון"
-            }
-        }
-
-        // Step 4: Active Etrog / Rimon portal host probe
-        val etrogHost = settings.etrogProbeHost.trim()
-        if (etrogHost.isNotEmpty()) {
-            val etrogCheck = checkHostContainsKeywords(network, etrogHost, keywords + listOf("etrog", "rimon", "אתרוג", "רימון"))
-            if (etrogCheck != null) {
-                return FilterProvider.ETROG to etrogCheck
-            }
-        }
-
-        return FilterProvider.STANDARD to "רשת רגילה (לא זוהה סינון נטפרי או אתרוג)"
-    }
-
-    private fun openProtectedSocket(network: Network, host: String, port: Int, timeoutMs: Int = 2500): Socket? {
-        val protector = socketProtectorRef.get()
-        return runCatching {
-            val addrs = network.getAllByName(host)
-            val targetAddr = addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull() ?: return null
-            val socket = Socket()
-            try {
-                if (protector != null) {
-                    if (!protector(socket)) throw java.io.IOException("protect() failed")
-                } else {
-                    network.bindSocket(socket)
-                }
-                socket.soTimeout = timeoutMs
-                socket.connect(InetSocketAddress(targetAddr, port), timeoutMs)
-                socket
-            } catch (e: Exception) {
-                runCatching { socket.close() }
-                throw e
-            }
-        }.getOrNull()
-    }
-
-    private fun checkNetFreeEndpoint(network: Network, probeUrl: String): String? {
-        val parsed = runCatching { URL(probeUrl) }.getOrNull() ?: return null
-        val host = parsed.host
-        val port = if (parsed.port > 0) parsed.port else if (parsed.protocol == "https") 443 else 80
-        val path = parsed.file.ifEmpty { "/user/0" }
-
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, port) ?: return null
-            rawSocket.use { sock ->
-                if (parsed.protocol == "https") {
-                    val sslSocket = createTrustAllSslFactory().createSocket(sock, host, port, true) as SSLSocket
-                    sslSocket.soTimeout = 2500
-                    sslSocket.startHandshake()
-                    val certs = sslSocket.session.peerCertificates
-                    val issuer = (certs.firstOrNull() as? X509Certificate)?.issuerX500Principal?.name.orEmpty()
-                    if (issuer.lowercase().contains("netfree")) {
-                        return "זוהה שרת ותעודת נטפרי ($host)"
-                    }
-                    val out = sslSocket.outputStream
-                    out.write("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.flush()
-                    val body = BufferedReader(InputStreamReader(sslSocket.inputStream)).readText()
-                    if (body.contains("isNetFree", ignoreCase = true) || body.contains("netfree", ignoreCase = true)) {
-                        return "זוהה חיבור נטפרי פעיל ($host)"
-                    }
-                } else {
-                    val out = sock.getOutputStream()
-                    out.write("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.flush()
-                    val body = BufferedReader(InputStreamReader(sock.getInputStream())).readText()
-                    if (body.contains("isNetFree", ignoreCase = true) || body.contains("netfree", ignoreCase = true)) {
-                        return "זוהה חיבור נטפרי פעיל ($host)"
-                    }
-                }
-            }
-            null
-        }.getOrNull()
-    }
-
-    private fun inspectTlsIssuer(network: Network, host: String, port: Int): String? {
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, port) ?: return null
-            rawSocket.use { sock ->
-                val sslSocket = createTrustAllSslFactory().createSocket(sock, host, port, true) as SSLSocket
-                sslSocket.soTimeout = 2500
-                sslSocket.startHandshake()
-                val cert = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
-                cert?.issuerX500Principal?.name
-            }
-        }.getOrNull()
-    }
-
-    private fun checkHostContainsKeywords(
-        network: Network,
-        host: String,
-        keywords: List<String>
-    ): String? {
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, 80) ?: return null
-            rawSocket.use { sock ->
-                val out = sock.getOutputStream()
-                out.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                out.flush()
-                val response = BufferedReader(InputStreamReader(sock.getInputStream())).readText().take(4096).lowercase()
-                if (keywords.any { response.contains(it) }) {
-                    "זוהה פורטל אתרוג/רימון ($host)"
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-    }
-
     private fun inspectInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
         val now = android.os.SystemClock.elapsedRealtime()
         caScanCache?.let { (kw, at, res) ->
@@ -426,10 +273,7 @@ class NetworkDetector(
     }
 
     private fun scanInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
-        val etrogWords = settings.etrogKeywords
-            .split(',', ';')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
+        val etrogWords = ProviderProbe.keywords(settings.etrogKeywords)
 
         var foundNetfree = false
         var foundEtrog = false
@@ -449,27 +293,6 @@ class NetworkDetector(
         }
         return foundNetfree to foundEtrog
     }
-
-    private fun createTrustAllSslFactory() = SSLContext.getInstance("TLS").apply {
-        val defaultTmf = runCatching {
-            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(null as KeyStore?)
-            }
-        }.getOrNull()
-        val defaultTm = defaultTmf?.trustManagers?.filterIsInstance<X509TrustManager>()?.firstOrNull()
-
-        val probeTm = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-                // Delegate to OS TrustManager (which trusts System + User NetFree CA certs via network_security_config)
-                // while still allowing peer-issuer inspection if the device hasn't installed the filter CA yet.
-                runCatching { defaultTm?.checkServerTrusted(chain, authType) }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> =
-                defaultTm?.acceptedIssuers ?: emptyArray()
-        })
-        init(null, probeTm, null)
-    }.socketFactory
 
     companion object {
         private const val MIN_PROBE_INTERVAL_MS = 30_000L

@@ -1,0 +1,204 @@
+package com.example.vpn
+
+import com.example.vpn.ByteOps.writeU16
+import com.example.vpn.ByteOps.writeU32
+import com.example.vpn.PacketParser.PROTO_TCP
+import com.example.vpn.PacketParser.PROTO_UDP
+import com.example.vpn.PacketParser.TCP_SYN
+
+/** Builds IPv4/IPv6 TCP and UDP packets with correct checksums. */
+internal object PacketBuilder {
+
+    fun buildTcpPacket(
+        ipVersion: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        window: Int = 65535,
+        payload: ByteArray? = null,
+        payloadOffset: Int = 0,
+        payloadLength: Int = 0,
+        mssOption: Int? = null
+    ): ByteArray {
+        val ipHeaderLen = if (ipVersion == 4) 20 else 40
+        val tcpOptionsLen = if (mssOption != null && (flags and TCP_SYN) != 0) 4 else 0
+        val tcpHeaderLen = 20 + tcpOptionsLen
+        val totalLen = ipHeaderLen + tcpHeaderLen + payloadLength
+        val out = ByteArray(totalLen)
+
+        if (ipVersion == 4) {
+            writeIpv4Header(out, totalLen, PROTO_TCP, srcIp, dstIp)
+        } else {
+            writeIpv6Header(out, tcpHeaderLen + payloadLength, PROTO_TCP, srcIp, dstIp)
+        }
+
+        val t = ipHeaderLen
+        writeU16(out, t, srcPort)
+        writeU16(out, t + 2, dstPort)
+        writeU32(out, t + 4, seq)
+        writeU32(out, t + 8, ack)
+        out[t + 12] = ((tcpHeaderLen / 4) shl 4).toByte()
+        out[t + 13] = (flags and 0x3F).toByte()
+        writeU16(out, t + 14, window.coerceIn(0, 65535))
+        // checksum at t+16 = 0
+        // urgent pointer at t+18 = 0
+
+        if (tcpOptionsLen == 4 && mssOption != null) {
+            out[t + 20] = 0x02
+            out[t + 21] = 0x04
+            writeU16(out, t + 22, mssOption)
+        }
+
+        if (payload != null && payloadLength > 0) {
+            System.arraycopy(payload, payloadOffset, out, t + tcpHeaderLen, payloadLength)
+        }
+
+        val tcpChecksum = computeTransportChecksum(
+            ipVersion = ipVersion,
+            protocol = PROTO_TCP,
+            srcIp = srcIp,
+            dstIp = dstIp,
+            data = out,
+            transportOffset = t,
+            transportLength = tcpHeaderLen + payloadLength
+        )
+        writeU16(out, t + 16, tcpChecksum)
+        return out
+    }
+
+    fun buildUdpPacket(
+        ipVersion: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        payload: ByteArray,
+        payloadOffset: Int = 0,
+        payloadLength: Int = payload.size
+    ): ByteArray {
+        val ipHeaderLen = if (ipVersion == 4) 20 else 40
+        val udpLen = 8 + payloadLength
+        val totalLen = ipHeaderLen + udpLen
+        val out = ByteArray(totalLen)
+
+        if (ipVersion == 4) {
+            writeIpv4Header(out, totalLen, PROTO_UDP, srcIp, dstIp)
+        } else {
+            writeIpv6Header(out, udpLen, PROTO_UDP, srcIp, dstIp)
+        }
+
+        val u = ipHeaderLen
+        writeU16(out, u, srcPort)
+        writeU16(out, u + 2, dstPort)
+        writeU16(out, u + 4, udpLen)
+        if (payloadLength > 0) {
+            System.arraycopy(payload, payloadOffset, out, u + 8, payloadLength)
+        }
+
+        val udpChecksum = computeTransportChecksum(
+            ipVersion = ipVersion,
+            protocol = PROTO_UDP,
+            srcIp = srcIp,
+            dstIp = dstIp,
+            data = out,
+            transportOffset = u,
+            transportLength = udpLen
+        )
+        writeU16(out, u + 6, if (udpChecksum == 0 && ipVersion == 6) 0xFFFF else udpChecksum)
+        return out
+    }
+
+    private fun writeIpv4Header(
+        out: ByteArray,
+        totalLen: Int,
+        protocol: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray
+    ) {
+        out[0] = 0x45
+        out[1] = 0x00
+        writeU16(out, 2, totalLen)
+        writeU16(out, 4, 0)
+        writeU16(out, 6, 0x4000) // Don't fragment
+        out[8] = 64
+        out[9] = protocol.toByte()
+        out[10] = 0; out[11] = 0
+        System.arraycopy(srcIp, 0, out, 12, 4)
+        System.arraycopy(dstIp, 0, out, 16, 4)
+        val csum = computeOnesComplementChecksum(out, 0, 20, initialSum = 0)
+        writeU16(out, 10, csum)
+    }
+
+    private fun writeIpv6Header(
+        out: ByteArray,
+        payloadLen: Int,
+        nextHeader: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray
+    ) {
+        out[0] = 0x60
+        out[1] = 0x00
+        out[2] = 0x00
+        out[3] = 0x00
+        writeU16(out, 4, payloadLen)
+        out[6] = nextHeader.toByte()
+        out[7] = 64
+        System.arraycopy(srcIp, 0, out, 8, 16)
+        System.arraycopy(dstIp, 0, out, 24, 16)
+    }
+
+    private fun computeTransportChecksum(
+        ipVersion: Int,
+        protocol: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        data: ByteArray,
+        transportOffset: Int,
+        transportLength: Int
+    ): Int {
+        var sum = 0
+        if (ipVersion == 4) {
+            for (i in 0 until 4 step 2) {
+                sum += ((srcIp[i].toInt() and 0xFF) shl 8) or (srcIp[i + 1].toInt() and 0xFF)
+                sum += ((dstIp[i].toInt() and 0xFF) shl 8) or (dstIp[i + 1].toInt() and 0xFF)
+            }
+            sum += protocol and 0xFF
+            sum += transportLength and 0xFFFF
+        } else {
+            for (i in 0 until 16 step 2) {
+                sum += ((srcIp[i].toInt() and 0xFF) shl 8) or (srcIp[i + 1].toInt() and 0xFF)
+                sum += ((dstIp[i].toInt() and 0xFF) shl 8) or (dstIp[i + 1].toInt() and 0xFF)
+            }
+            sum += (transportLength ushr 16) and 0xFFFF
+            sum += transportLength and 0xFFFF
+            sum += protocol and 0xFF
+        }
+        return computeOnesComplementChecksum(data, transportOffset, transportLength, sum)
+    }
+
+    private fun computeOnesComplementChecksum(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        initialSum: Int
+    ): Int {
+        var sum = initialSum
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            sum += ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) {
+            sum += (data[i].toInt() and 0xFF) shl 8
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        return sum.inv() and 0xFFFF
+    }
+}
