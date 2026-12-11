@@ -66,6 +66,46 @@ data class PendingBackupImport(
     val domainRulesCount: Int
 )
 
+/** Builds what the screens show from the raw tables read from the VPN app. Pure, so it is unit-testable. */
+internal object UiStateAssembler {
+    fun build(
+        connectionState: ConnectionState,
+        connectionError: String?,
+        vpnStats: VpnStats,
+        networkContext: NetworkContext,
+        settings: FirewallSettings,
+        installed: List<InstalledAppInfo>,
+        appRules: List<AppRuleEntity>,
+        domainRules: List<DomainRuleEntity>,
+        logs: List<ConnectionLogEntity>,
+        signatures: List<AppSignatureInfo>,
+        isRefreshingApps: Boolean
+    ): FirewallUiState {
+        val rulesByPackage = appRules.associateBy { it.packageName }
+        val apps = installed.map { info ->
+            val rule = rulesByPackage[info.packageName]
+            val (action, mode) = resolveEffectiveAppAction(info, rule, settings, networkContext)
+            AppWithRule(info, rule, action, mode)
+        }
+        return FirewallUiState(
+            connectionState = connectionState,
+            connectionError = connectionError,
+            vpnStats = vpnStats,
+            networkContext = networkContext,
+            settings = settings,
+            apps = apps,
+            domainRules = domainRules,
+            logs = logs,
+            protectedSignaturePackages = signatures.mapTo(HashSet(signatures.size)) { it.packageName },
+            isRefreshingApps = isRefreshingApps
+        )
+    }
+}
+
+/**
+ * Screen state holder. Stores nothing itself: every change is a command to the VPN app, and every screen
+ * value is read back from it (see RemoteFirewallClient).
+ */
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     private val client = RemoteFirewallClient(application)
     private val _isRefreshingApps = MutableStateFlow(false)
@@ -78,6 +118,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     val saveErrorEvents: SharedFlow<String> = client.saveErrorEvents
 
+    @Suppress("UNCHECKED_CAST")
     val uiState: StateFlow<FirewallUiState> = combine(
         client.connectionState,
         client.connectionError,
@@ -90,52 +131,19 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         client.logs,
         client.appSignatures,
         _isRefreshingApps
-    ) { values ->
-        val connState = values[0] as ConnectionState
-        val connErr = values[1] as String?
-        val vpnStats = values[2] as VpnStats
-        val netCtx = values[3] as NetworkContext
-        val settings = values[4] as FirewallSettings
-        @Suppress("UNCHECKED_CAST")
-        val installed = values[5] as List<InstalledAppInfo>
-        @Suppress("UNCHECKED_CAST")
-        val appRules = values[6] as List<AppRuleEntity>
-        @Suppress("UNCHECKED_CAST")
-        val domainRules = values[7] as List<DomainRuleEntity>
-        @Suppress("UNCHECKED_CAST")
-        val logs = values[8] as List<ConnectionLogEntity>
-        @Suppress("UNCHECKED_CAST")
-        val signatures = values[9] as List<AppSignatureInfo>
-        val refreshing = values[10] as Boolean
-
-        val rulesMap = appRules.associateBy { it.packageName }
-        val combinedApps = installed.map { info ->
-            val rule = rulesMap[info.packageName]
-            val (effectiveAction, effectiveMode) = resolveEffectiveAppAction(
-                app = info,
-                rule = rule,
-                settings = settings,
-                networkContext = netCtx
-            )
-            AppWithRule(
-                app = info,
-                rule = rule,
-                effectiveActionNow = effectiveAction,
-                effectiveDomainMode = effectiveMode
-            )
-        }
-
-        FirewallUiState(
-            connectionState = connState,
-            connectionError = connErr,
-            vpnStats = vpnStats,
-            networkContext = netCtx,
-            settings = settings,
-            apps = combinedApps,
-            domainRules = domainRules,
-            logs = logs,
-            protectedSignaturePackages = signatures.mapTo(HashSet(signatures.size)) { it.packageName },
-            isRefreshingApps = refreshing
+    ) { v ->
+        UiStateAssembler.build(
+            connectionState = v[0] as ConnectionState,
+            connectionError = v[1] as String?,
+            vpnStats = v[2] as VpnStats,
+            networkContext = v[3] as NetworkContext,
+            settings = v[4] as FirewallSettings,
+            installed = v[5] as List<InstalledAppInfo>,
+            appRules = v[6] as List<AppRuleEntity>,
+            domainRules = v[7] as List<DomainRuleEntity>,
+            logs = v[8] as List<ConnectionLogEntity>,
+            signatures = v[9] as List<AppSignatureInfo>,
+            isRefreshingApps = v[10] as Boolean
         )
     }.stateIn(
         scope = viewModelScope,
@@ -145,31 +153,36 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun getAppIcon(packageName: String): Drawable? = client.getAppIcon(packageName)
 
-    fun retryConnection() {
-        viewModelScope.launch {
-            client.refreshAll()
-        }
+    /** Fire-and-forget command to the VPN app. Failures surface through [saveErrorEvents]. */
+    private fun command(block: suspend (RemoteFirewallClient) -> Unit) {
+        viewModelScope.launch { block(client) }
     }
+
+    private fun feedback(success: Boolean, message: String) {
+        _backupFeedback.value = BackupFeedback(success, message)
+    }
+
+    // --- Connection and inventory -------------------------------------------------------------
+
+    fun retryConnection() = command { it.refreshAll() }
 
     fun refreshApps() {
         viewModelScope.launch {
             _isRefreshingApps.value = true
-            client.refreshApps()
-            _isRefreshingApps.value = false
+            try {
+                client.refreshApps()
+            } finally {
+                _isRefreshingApps.value = false
+            }
         }
     }
 
-    fun triggerNetworkProbe() {
-        viewModelScope.launch {
-            client.triggerProbe()
-        }
-    }
+    fun triggerNetworkProbe() = command { it.triggerProbe() }
 
-    fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
-        viewModelScope.launch {
-            client.setAppDefaultAction(packageName, action)
-        }
-    }
+    // --- App rules ------------------------------------------------------------------------------
+
+    fun setAppDefaultAction(packageName: String, action: AppRuleAction) =
+        command { it.setAppDefaultAction(packageName, action) }
 
     fun updateAppRuleFields(
         packageName: String,
@@ -179,19 +192,24 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         netfreeAction: AppRuleAction? = null,
         etrogAction: AppRuleAction? = null,
         domainFilterMode: DomainFilterMode? = null
-    ) {
-        viewModelScope.launch {
-            client.updateAppRuleFields(
-                packageName = packageName,
-                defaultAction = defaultAction,
-                wifiAction = wifiAction,
-                cellularAction = cellularAction,
-                netfreeAction = netfreeAction,
-                etrogAction = etrogAction,
-                domainFilterMode = domainFilterMode
-            )
-        }
+    ) = command {
+        it.updateAppRuleFields(
+            packageName = packageName,
+            defaultAction = defaultAction,
+            wifiAction = wifiAction,
+            cellularAction = cellularAction,
+            netfreeAction = netfreeAction,
+            etrogAction = etrogAction,
+            domainFilterMode = domainFilterMode
+        )
     }
+
+    fun applyActionToAllSystemApps(action: AppRuleAction) = command { it.applyActionToAllSystemApps(action) }
+
+    fun resetSystemAppsToDefault(defaultAction: AppRuleAction) =
+        command { it.resetSystemAppsToDefault(defaultAction) }
+
+    // --- Domain rules ---------------------------------------------------------------------------
 
     fun addDomainRule(
         pattern: String,
@@ -200,11 +218,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null,
         includeSubpaths: Boolean = true
-    ) {
-        viewModelScope.launch {
-            client.addDomainRule(pattern, listType, scope, matchMode, packageName, includeSubpaths)
-        }
-    }
+    ) = command { it.addDomainRule(pattern, listType, scope, matchMode, packageName, includeSubpaths) }
 
     fun addDomainRulesBulk(
         rawLines: String,
@@ -213,162 +227,71 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null,
         includeSubpaths: Boolean = true
-    ) {
-        viewModelScope.launch {
-            client.addDomainRulesBulk(rawLines, listType, scope, matchMode, packageName, includeSubpaths)
-        }
-    }
+    ) = command { it.addDomainRulesBulk(rawLines, listType, scope, matchMode, packageName, includeSubpaths) }
 
-    fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
-        viewModelScope.launch {
-            client.setDomainRuleEnabled(id, enabled)
-        }
-    }
+    fun setDomainRuleEnabled(id: Long, enabled: Boolean) = command { it.setDomainRuleEnabled(id, enabled) }
 
-    fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
-        viewModelScope.launch {
-            client.setDomainRuleMatchMode(id, matchMode)
-        }
-    }
+    fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) =
+        command { it.setDomainRuleMatchMode(id, matchMode) }
 
-    fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
-        viewModelScope.launch {
-            client.setDomainRuleIncludeSubpaths(id, includeSubpaths)
-        }
-    }
+    fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) =
+        command { it.setDomainRuleIncludeSubpaths(id, includeSubpaths) }
 
-    fun deleteDomainRule(id: Long) {
-        viewModelScope.launch {
-            client.deleteDomainRule(id)
-        }
-    }
+    fun deleteDomainRule(id: Long) = command { it.deleteDomainRule(id) }
 
-    fun clearLogs() {
-        viewModelScope.launch {
-            client.clearLogs()
-        }
-    }
+    // --- Settings -------------------------------------------------------------------------------
 
-    fun setDefaultNewAppAction(action: AppRuleAction) {
-        viewModelScope.launch {
-            client.setDefaultNewAppAction(action)
-        }
-    }
+    fun clearLogs() = command { it.clearLogs() }
 
-    fun setDefaultSystemAppAction(action: AppRuleAction) {
-        viewModelScope.launch {
-            client.setDefaultSystemAppAction(action)
-        }
-    }
+    fun setDefaultNewAppAction(action: AppRuleAction) = command { it.setDefaultNewAppAction(action) }
 
-    fun applyActionToAllSystemApps(action: AppRuleAction) {
-        viewModelScope.launch {
-            client.applyActionToAllSystemApps(action)
-        }
-    }
+    fun setDefaultSystemAppAction(action: AppRuleAction) = command { it.setDefaultSystemAppAction(action) }
 
-    fun resetSystemAppsToDefault(defaultAction: AppRuleAction) {
-        viewModelScope.launch {
-            client.resetSystemAppsToDefault(defaultAction)
-        }
-    }
+    fun setGlobalDomainMode(mode: DomainFilterMode) = command { it.setGlobalDomainMode(mode) }
 
-    fun setGlobalDomainMode(mode: DomainFilterMode) {
-        viewModelScope.launch {
-            client.setGlobalDomainMode(mode)
-        }
-    }
+    fun setDomainMatchMode(mode: DomainMatchMode) = command { it.setDomainMatchMode(mode) }
 
-    fun setDomainMatchMode(mode: DomainMatchMode) {
-        viewModelScope.launch {
-            client.setDomainMatchMode(mode)
-        }
-    }
+    fun setLogGroupingMode(mode: LogGroupingMode) = command { it.setLogGroupingMode(mode) }
 
-    fun setLogGroupingMode(mode: LogGroupingMode) {
-        viewModelScope.launch {
-            client.setLogGroupingMode(mode)
-        }
-    }
+    fun setLoggingEnabled(enabled: Boolean) = command { it.setLoggingEnabled(enabled) }
 
-    fun setLoggingEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            client.setLoggingEnabled(enabled)
-        }
-    }
+    fun setShowSystemApps(show: Boolean) = command { it.setShowSystemApps(show) }
 
-    fun setShowSystemApps(show: Boolean) {
-        viewModelScope.launch {
-            client.setShowSystemApps(show)
-        }
-    }
+    fun setAutoProbe(enabled: Boolean) = command { it.setAutoProbe(enabled) }
 
-    fun setAutoProbe(enabled: Boolean) {
-        viewModelScope.launch {
-            client.setAutoProbe(enabled)
-        }
-    }
+    fun setManualProviderOverride(provider: FilterProvider?) = command { it.setManualProviderOverride(provider) }
 
-    fun setManualProviderOverride(provider: FilterProvider?) {
-        viewModelScope.launch {
-            client.setManualProviderOverride(provider)
-        }
-    }
+    fun setAdvancedSignatureProtection(enabled: Boolean) = command { it.setAdvancedSignatureProtection(enabled) }
 
-    fun setAdvancedSignatureProtection(enabled: Boolean) {
-        viewModelScope.launch {
-            client.setAdvancedSignatureProtection(enabled)
-        }
-    }
+    fun updateProbeConfig(netfreeUrl: String, etrogHost: String, etrogKeywords: String) =
+        command { it.updateProbeConfig(netfreeUrl, etrogHost, etrogKeywords) }
 
-    fun updateProbeConfig(netfreeUrl: String, etrogHost: String, etrogKeywords: String) {
-        viewModelScope.launch {
-            client.updateProbeConfig(netfreeUrl, etrogHost, etrogKeywords)
-        }
-    }
+    // --- Backup ---------------------------------------------------------------------------------
 
     fun exportBackupToUri(uri: Uri) {
         viewModelScope.launch {
-            val exportRes = client.exportBackupJson()
-            exportRes.fold(
+            client.exportBackupJson().fold(
                 onSuccess = { json ->
-                    val writeRes = withContext(Dispatchers.IO) {
-                        runCatching {
-                            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
-                                out.write(json.toByteArray(Charsets.UTF_8))
-                                out.flush()
-                            } ?: error("לא ניתן לפתוח את הקובץ לכתיבה")
-                        }
-                    }
-                    writeRes.fold(
+                    writeToUri(uri, json.toByteArray(Charsets.UTF_8), "לא ניתן לפתוח את הקובץ לכתיבה").fold(
                         onSuccess = {
-                            val stateNow = uiState.value
-                            _backupFeedback.value = BackupFeedback(
-                                isSuccess = true,
-                                message = "הגיבוי נשמר בהצלחה (${stateNow.apps.count { it.rule != null }} חוקי אפליקציות, ${stateNow.domainRules.size} כתובות)."
+                            val now = uiState.value
+                            feedback(
+                                true,
+                                "הגיבוי נשמר בהצלחה (${now.apps.count { it.rule != null }} חוקי אפליקציות, ${now.domainRules.size} כתובות)."
                             )
                         },
-                        onFailure = { err ->
-                            _backupFeedback.value = BackupFeedback(
-                                isSuccess = false,
-                                message = err.message ?: "שגיאה בשמירת קובץ הגיבוי"
-                            )
-                        }
+                        onFailure = { feedback(false, it.message ?: "שגיאה בשמירת קובץ הגיבוי") }
                     )
                 },
-                onFailure = { err ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = false,
-                        message = err.message ?: "שגיאה בייצוא ההגדרות"
-                    )
-                }
+                onFailure = { feedback(false, it.message ?: "שגיאה בייצוא ההגדרות") }
             )
         }
     }
 
+    /** Reads the chosen file and shows a preview (counts only); nothing is applied until the user confirms. */
     fun prepareImportFromUri(uri: Uri) {
         viewModelScope.launch {
-            val readRes = withContext(Dispatchers.IO) {
+            val read = withContext(Dispatchers.IO) {
                 runCatching {
                     val raw = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
                         input.bufferedReader(Charsets.UTF_8).readText()
@@ -377,25 +300,16 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     if (root.optString("format", "") != "netwall_backup") {
                         error("קובץ זה אינו קובץ גיבוי תקין של חומת רשת")
                     }
-                    val appCount = root.optJSONArray("appRules")?.length() ?: 0
-                    val domainCount = root.optJSONArray("domainRules")?.length() ?: 0
                     PendingBackupImport(
                         rawJson = raw,
-                        appRulesCount = appCount,
-                        domainRulesCount = domainCount
+                        appRulesCount = root.optJSONArray("appRules")?.length() ?: 0,
+                        domainRulesCount = root.optJSONArray("domainRules")?.length() ?: 0
                     )
                 }
             }
-            readRes.fold(
-                onSuccess = { pending ->
-                    _pendingImport.value = pending
-                },
-                onFailure = { err ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = false,
-                        message = err.message ?: "קובץ הגיבוי אינו תקין"
-                    )
-                }
+            read.fold(
+                onSuccess = { _pendingImport.value = it },
+                onFailure = { feedback(false, it.message ?: "קובץ הגיבוי אינו תקין") }
             )
         }
     }
@@ -404,20 +318,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val pending = _pendingImport.value ?: return
         _pendingImport.value = null
         viewModelScope.launch {
-            val res = client.importBackupJson(pending.rawJson)
-            res.fold(
+            client.importBackupJson(pending.rawJson).fold(
                 onSuccess = { (appCount, domainCount) ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = true,
-                        message = "הגדרות שוחזרו בהצלחה ($appCount חוקי אפליקציות, $domainCount כתובות)."
-                    )
+                    feedback(true, "הגדרות שוחזרו בהצלחה ($appCount חוקי אפליקציות, $domainCount כתובות).")
                 },
-                onFailure = { err ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = false,
-                        message = err.message ?: "שגיאה בייבוא ההגדרות"
-                    )
-                }
+                onFailure = { feedback(false, it.message ?: "שגיאה בייבוא ההגדרות") }
             )
         }
     }
@@ -430,16 +335,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _backupFeedback.value = null
     }
 
+    // --- Local CA certificate -------------------------------------------------------------------
+
     fun fetchCaCertForInstall(onResult: (ByteArray) -> Unit) {
         viewModelScope.launch {
             client.fetchCaCertDer().fold(
-                onSuccess = { bytes -> onResult(bytes) },
-                onFailure = { err ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = false,
-                        message = err.message ?: "שגיאה בטעינת תעודת האבטחה"
-                    )
-                }
+                onSuccess = onResult,
+                onFailure = { feedback(false, it.message ?: "שגיאה בטעינת תעודת האבטחה") }
             )
         }
     }
@@ -448,36 +350,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             client.fetchCaCertDer().fold(
                 onSuccess = { bytes ->
-                    val writeRes = withContext(Dispatchers.IO) {
-                        runCatching {
-                            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
-                                out.write(bytes)
-                                out.flush()
-                            } ?: error("לא ניתן לשמור את קובץ התעודה")
-                        }
-                    }
-                    writeRes.fold(
+                    writeToUri(uri, bytes, "לא ניתן לשמור את קובץ התעודה").fold(
                         onSuccess = {
-                            _backupFeedback.value = BackupFeedback(
-                                isSuccess = true,
-                                message = "קובץ התעודה נשמר! בהגדרות אנדרואיד > אבטחה > הצפנה ואישורים > התקן תעודה > אישור CA בחר את הקובץ שנשמר."
+                            feedback(
+                                true,
+                                "קובץ התעודה נשמר! בהגדרות אנדרואיד > אבטחה > הצפנה ואישורים > התקן תעודה > אישור CA בחר את הקובץ שנשמר."
                             )
                         },
-                        onFailure = { err ->
-                            _backupFeedback.value = BackupFeedback(
-                                isSuccess = false,
-                                message = err.message ?: "שגיאה בשמירת התעודה"
-                            )
-                        }
+                        onFailure = { feedback(false, it.message ?: "שגיאה בשמירת התעודה") }
                     )
                 },
-                onFailure = { err ->
-                    _backupFeedback.value = BackupFeedback(
-                        isSuccess = false,
-                        message = err.message ?: "שגיאה ביצירת התעודה"
-                    )
-                }
+                onFailure = { feedback(false, it.message ?: "שגיאה ביצירת התעודה") }
             )
         }
     }
+
+    private suspend fun writeToUri(uri: Uri, bytes: ByteArray, openError: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: error(openError)
+            }
+        }
 }
