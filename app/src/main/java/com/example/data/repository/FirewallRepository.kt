@@ -2,7 +2,6 @@ package com.example.data.repository
 
 import android.content.Context
 import android.graphics.drawable.Drawable
-import com.example.data.backup.FirewallBackupCodec
 import com.example.data.db.AppRuleEntity
 import com.example.data.db.AppSignatureEntity
 import com.example.data.db.ConnectionLogEntity
@@ -22,8 +21,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -50,40 +47,13 @@ class FirewallRepository(
     val recentLogsFlow: Flow<List<ConnectionLogEntity>> = dao.observeRecentLogs(250)
     val settingsFlow: Flow<FirewallSettings> = settingsRepository.settingsFlow
 
+    private val backup = BackupService(dao, settingsRepository, signatures)
+
     init {
         inventory.onNewUidPackages = signatures::guardNewUidPackages
-        repoScope.launch {
-            dao.observeAllAppRules().collect { list ->
-                // Update in place (no clear()) so readers never observe an empty map mid-refresh.
-                val fresh = list.associateBy { it.packageName }
-                appRules.latest.keys.retainAll(fresh.keys)
-                appRules.latest.putAll(fresh)
-            }
-        }
-        repoScope.launch {
-            dao.observeAllAppSignatures().collect { list ->
-                signatures.replaceRecorded(list)
-            }
-        }
-        repoScope.launch {
-            combine(
-                settingsRepository.settingsFlow,
-                dao.observeAllAppRules(),
-                dao.observeAllDomainRules(),
-                inventory.apps
-            ) { settings, appRuleList, domainRuleList, apps ->
-                val systemPkgs = apps.asSequence().filter { it.isSystemApp }.map { it.packageName }.toSet()
-                Quad(settings, appRuleList, domainRuleList, systemPkgs)
-            }.collect { (settings, appRuleList, domainRuleList, systemPkgs) ->
-                ruleEvaluator.updateSnapshot(settings, appRuleList, domainRuleList, systemPkgs)
-            }
-        }
-        repoScope.launch {
-            refreshInstalledApps()
-        }
+        RuleSync(dao, settingsRepository, ruleEvaluator, inventory, appRules, signatures).start(repoScope)
+        repoScope.launch { refreshInstalledApps() }
     }
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /**
      * Full re-list of the installed apps (startup and explicit refresh). Install / uninstall events never come
@@ -208,26 +178,10 @@ class FirewallRepository(
         val domainRulesCount: Int
     )
 
-    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
-        val currentSettings = settingsRepository.settingsFlow.first()
-        FirewallBackupCodec.encode(
-            currentSettings,
-            dao.getAllAppRulesSync(),
-            dao.getAllDomainRulesSync(),
-            dao.getAllAppSignaturesSync()
-        )
-    }
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) { backup.export() }
 
     suspend fun importBackupJson(jsonString: String): ImportBackupResult = withContext(Dispatchers.IO) {
-        val payload = FirewallBackupCodec.decode(jsonString)
-        settingsRepository.applyImportedSettings(payload.settings)
-        dao.replaceAllRules(payload.appRules, payload.domainRules, payload.appSignatures)
-        if (payload.settings.advancedSignatureProtection) {
-            signatures.reconcileAll(recordMissing = true)
-        }
-        ImportBackupResult(
-            appRulesCount = payload.appRules.size,
-            domainRulesCount = payload.domainRules.size
-        )
+        val counts = backup.import(jsonString)
+        ImportBackupResult(appRulesCount = counts.appRules, domainRulesCount = counts.domainRules)
     }
 }
