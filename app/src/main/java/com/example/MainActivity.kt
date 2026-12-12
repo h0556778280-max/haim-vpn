@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +47,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -145,119 +149,139 @@ private fun VpnActivatorScreen() {
         }
     }
 
+    var logFilter by remember { mutableStateOf(LogFilter.ALL) }
+    val logs by statusState.logs
+
     Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 20.dp),
-            contentAlignment = Alignment.Center
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
         ) {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier
-                    .widthIn(max = 420.dp)
-                    .fillMaxWidth()
-                    .border(
-                        width = 1.dp,
-                        color = accentColor.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(24.dp)
-                    )
+            LazyColumn(
+                modifier = Modifier.widthIn(max = 480.dp).fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    accentColor.copy(alpha = 0.16f),
-                                    Color.Transparent
-                                )
-                            )
-                        )
-                        .padding(horizontal = 20.dp, vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(accentColor.copy(alpha = 0.18f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (vpnActive) Icons.Default.VerifiedUser else Icons.Default.Shield,
-                            contentDescription = if (vpnActive) "VPN פעיל" else "VPN כבוי",
-                            tint = accentColor,
-                            modifier = Modifier.size(38.dp)
-                        )
-                    }
+                item(key = "toggle") { VpnToggleCard(vpnActive, vpnStatus.lastError, accentColor, toggleVpn) }
+                item(key = "network") { NetworkCard(vpnStatus.network) }
+                connectionLogSection(logs, logFilter) { logFilter = it }
+            }
+        }
+    }
+}
 
-                    Text(
-                        text = if (vpnActive) "VPN פעיל" else "VPN כבוי",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center
+@Composable
+private fun VpnToggleCard(
+    vpnActive: Boolean,
+    lastError: String?,
+    accentColor: Color,
+    onToggle: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = accentColor.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(24.dp)
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.16f),
+                            Color.Transparent
+                        )
                     )
+                )
+                .padding(horizontal = 20.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(accentColor.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (vpnActive) Icons.Default.VerifiedUser else Icons.Default.Shield,
+                    contentDescription = if (vpnActive) "VPN פעיל" else "VPN כבוי",
+                    tint = accentColor,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
 
-                    Text(
-                        text = if (vpnActive) {
-                            "חומת הרשת מסננת כעת את כל התעבורה במכשיר."
-                        } else {
-                            "לחץ להפעלת סינון ה-VPN המקומי."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
+            Text(
+                text = if (vpnActive) "VPN פעיל" else "VPN כבוי",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
 
-                    vpnStatus.lastError?.let { err ->
-                        Text(
-                            text = "שגיאה: $err",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            textAlign = TextAlign.Center
-                        )
+            Text(
+                text = if (vpnActive) {
+                    "חומת הרשת מסננת כעת את כל התעבורה במכשיר."
+                } else {
+                    "לחץ להפעלת סינון ה-VPN המקומי."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+
+            lastError?.let { err ->
+                Text(
+                    text = "שגיאה: $err",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            Button(
+                onClick = onToggle,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (vpnActive) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    contentColor = if (vpnActive) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onPrimary
                     }
-
-                    Spacer(Modifier.height(4.dp))
-
-                    Button(
-                        onClick = toggleVpn,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (vpnActive) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.primary
-                            },
-                            contentColor = if (vpnActive) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onPrimary
-                            }
-                        ),
-                        shape = RoundedCornerShape(16.dp),
-                        contentPadding = PaddingValues(vertical = 16.dp, horizontal = 20.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 56.dp)
-                            .testTag("vpn_toggle_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PowerSettingsNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            text = if (vpnActive) "כבה VPN" else "הפעל VPN",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
+                ),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(vertical = 16.dp, horizontal = 20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 56.dp)
+                    .testTag("vpn_toggle_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PowerSettingsNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    text = if (vpnActive) "כבה VPN" else "הפעל VPN",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }
