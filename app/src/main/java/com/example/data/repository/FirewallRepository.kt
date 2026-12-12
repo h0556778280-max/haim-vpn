@@ -40,11 +40,11 @@ class FirewallRepository(
 
     private val inventory = AppInventory(context)
     val installedApps: StateFlow<List<InstalledAppInfo>> = inventory.apps
-    private val signatures = SignatureGuard(
+    private val signatures: SignatureGuard = SignatureGuard(
         context, dao, settingsRepository, ruleEvaluator, inventory, repoScope
     ) { appRules.latest.remove(it) }
-    private val appRules = AppRuleStore(dao, settingsRepository, ruleEvaluator, inventory, signatures)
-    private val domainRules = DomainRuleStore(dao, ruleEvaluator, appRules, signatures)
+    private val appRules: AppRuleStore = AppRuleStore(dao, settingsRepository, ruleEvaluator, inventory, signatures)
+    private val domainRules: DomainRuleStore = DomainRuleStore(dao, ruleEvaluator, appRules, signatures)
 
     val appRulesFlow: Flow<List<AppRuleEntity>> = dao.observeAllAppRules()
     val domainRulesFlow: Flow<List<DomainRuleEntity>> = dao.observeAllDomainRules()
