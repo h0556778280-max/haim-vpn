@@ -11,6 +11,9 @@ internal enum class AppFilterTab(val label: String) {
     CUSTOM("תנאים מיוחדים")
 }
 
+/** Pseudo package of traffic that belongs to no app (same value as the VPN app's contract). */
+internal const val UNATTRIBUTED_PACKAGE = "uid:-1"
+
 /** Pure list filtering of the apps screen: visibility of system apps, text search and the selected tab. */
 internal object AppFilter {
 
@@ -21,12 +24,14 @@ internal object AppFilter {
         showSystemApps: Boolean
     ): List<AppWithRule> {
         val q = query.trim().lowercase()
-        return apps.filter { item ->
-            visible(item, tab, showSystemApps) && matchesText(item, q) && matchesTab(item, tab)
-        }
+        return apps
+            .filter { item -> visible(item, tab, showSystemApps) && matchesText(item, q) && matchesTab(item, tab) }
+            // The "no app" entry behaves like another app but is pinned to the top so it is easy to find.
+            .sortedByDescending { it.app.packageName == UNATTRIBUTED_PACKAGE }
     }
 
     private fun visible(item: AppWithRule, tab: AppFilterTab, showSystemApps: Boolean) = when {
+        item.app.packageName == UNATTRIBUTED_PACKAGE -> true
         tab == AppFilterTab.SYSTEM -> item.app.isSystemApp
         else -> showSystemApps || !item.app.isSystemApp
     }

@@ -116,4 +116,21 @@ class RuleEvaluatorDecisionTest {
         assertEquals(FlowVerdict.ALLOW, e.evaluate("app.x", "a.com", 443, false, net).verdict)
         assertEquals(FlowVerdict.BLOCK, e.evaluate("app.y", "a.com", 443, false, net).verdict)
     }
+
+    @Test fun trafficWithoutAppUsesItsOwnPseudoAppRule() {
+        val pseudo = "uid:-1"
+        val ev = RuleEvaluator(own).also {
+            it.updateSnapshot(
+                settings = FirewallSettings(),
+                appRules = listOf(AppRuleEntity(packageName = pseudo, defaultAction = AppRuleAction.ALLOW)),
+                domainRules = emptyList()
+            )
+        }
+        assertEquals(AppRuleAction.ALLOW, ev.resolveEffectiveAppAction(pseudo, net).first)
+        // Without a rule it stays default-deny like any system component.
+        val none = RuleEvaluator(own).also {
+            it.updateSnapshot(FirewallSettings(), emptyList(), emptyList())
+        }
+        assertEquals(AppRuleAction.BLOCK, none.resolveEffectiveAppAction(pseudo, net).first)
+    }
 }

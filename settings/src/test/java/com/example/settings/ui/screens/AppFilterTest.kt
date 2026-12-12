@@ -53,4 +53,13 @@ class AppFilterTest {
         val result = AppFilter.apply(listOf(custom, plain, app("com.user.none")), "", AppFilterTab.CUSTOM, false)
         assertEquals(listOf("com.user.wifi"), result.map { it.app.packageName })
     }
+
+    @Test fun unattributedTrafficIsAlwaysVisibleAndPinnedFirst() {
+        val noApp = app(UNATTRIBUTED_PACKAGE, "תעבורה ללא אפליקציה", system = true)
+        val list = listOf(apps[0], noApp)
+        assertEquals(
+            listOf(UNATTRIBUTED_PACKAGE, "com.user.chat"),
+            AppFilter.apply(list, "", AppFilterTab.ALL, showSystemApps = false).map { it.app.packageName }
+        )
+    }
 }

@@ -78,7 +78,8 @@ class AppInventory(private val context: Context) {
     }
 
     fun packageForUid(uid: Int): String? {
-        if (uid < 0) return null
+        // Traffic the OS cannot attribute to any UID is a pseudo-app of its own, so it can have rules like any app.
+        if (uid < 0) return UNATTRIBUTED_PACKAGE
         SPECIAL.firstOrNull { it.uid == uid }?.let { return it.pkg }
         if (uid == android.os.Process.myUid()) return context.packageName
         uidPackages[uid]?.firstOrNull()?.let { return it }
@@ -123,8 +124,12 @@ class AppInventory(private val context: Context) {
 
     private data class Special(val uid: Int, val pkg: String, val label: String)
 
-    private companion object {
-        val SPECIAL = listOf(
+    companion object {
+        /** Pseudo package for traffic that belongs to no app (owner UID unknown). Part of the IPC contract. */
+        const val UNATTRIBUTED_PACKAGE = "uid:-1"
+
+        private val SPECIAL = listOf(
+            Special(-1, UNATTRIBUTED_PACKAGE, "תעבורה ללא אפליקציה"),
             Special(1000, "uid:1000", "מערכת אנדרואיד (UID 1000)"),
             Special(0, "uid:0", "ליבה ו-Root (UID 0)"),
             Special(1051, "uid:1051", "שירות DNS מערכתי (Netd)")
