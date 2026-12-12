@@ -376,311 +376,314 @@ class TunSessionEngine(
         val key = SessionKey(
             pkt.ipVersion, PacketParser.PROTO_TCP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort
         )
-        val existing = tcpSessions[key]
+        val session = tcpSessions[key]
         val flags = pkt.tcpFlags
 
         if ((flags and PacketParser.TCP_RST) != 0) {
-            existing?.let { closeTcpSession(it, tcpSessions, sendRst = false) }
+            session?.let { closeTcpSession(it, tcpSessions, sendRst = false) }
+            return
+        }
+        if (session == null) {
+            openTcpFlow(pkt, key, selector, tcpSessions)
             return
         }
 
-        if (existing == null) {
-            if ((flags and PacketParser.TCP_SYN) == 0 || (flags and PacketParser.TCP_ACK) != 0) {
-                // Unknown non-SYN TCP packet: reset cleanly
-                sendTcpReset(pkt)
-                return
-            }
-
-            if (tcpSessions.size >= MAX_TCP_SESSIONS) {
-                // Resource guard: refuse new connections instead of exhausting file descriptors.
-                sendTcpReset(pkt)
-                return
-            }
-
-            val uid = resolveUid(PacketParser.PROTO_TCP, pkt)
-            val pkg = repository.resolvePackageForUid(uid)
-            val label = repository.resolveLabelForUid(uid, pkg)
-            val dstIpStr = pkt.dstAddress.hostAddress ?: ""
-            val cachedDomain = ipToDomainCache[dstIpStr]
-            val netCtx = networkDetector.getCurrentContext()
-
-            val eval = repository.ruleEvaluator.evaluate(
-                packageName = pkg,
-                domain = cachedDomain,
-                destinationPort = pkt.dstPort,
-                isTcpSynPhase = true,
-                networkContext = netCtx
-            )
-
-            // 80/443 are always inspected. Other ports are inspected only when the (DNS-learned) host has a path rule,
-            // so server-first protocols and unrelated traffic are never delayed or decrypted.
-            val isHttpOrTlsPort = pkt.dstPort == 443 || pkt.dstPort == 80 ||
-                (eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER &&
-                    repository.ruleEvaluator.hostHasPathRule(pkg, cachedDomain, netCtx))
-            val deferForPortInspection = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER && isHttpOrTlsPort
-
-            if (eval.verdict == FlowVerdict.BLOCK && !deferForPortInspection) {
-                counters.blockedPackets.incrementAndGet()
-                sendTcpReset(pkt)
-                recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, false, eval.reason, netCtx)
-                return
-            }
-
-            // Always inspect actual TLS SNI / HTTP Host for DOMAIN_FILTER sessions on 80/443
-            // so shared CDN IPs cannot spoof or bypass per-domain rules.
-            val deferSni = eval.verdict == FlowVerdict.DEFER_FOR_SNI || deferForPortInspection
-            var openedChannel: SocketChannel? = null
-            val channel = try {
-                SocketChannel.open().also { openedChannel = it }.apply {
-                    configureBlocking(false)
-                    socket().tcpNoDelay = true
-                    // An unprotected upstream socket would route back into our own TUN (loop).
-                    if (!vpnService.protect(socket())) throw java.io.IOException("protect() failed")
-                    connect(InetSocketAddress(pkt.dstAddress, pkt.dstPort))
-                }
-            } catch (_: Exception) {
-                runCatching { openedChannel?.close() }
-                sendTcpReset(pkt)
-                return
-            }
-
-            val serverInitialSeq = (System.nanoTime() and 0x7FFFFFFFL)
-            val session = TcpSession(
-                key = key,
-                uid = uid,
-                packageName = pkg,
-                appLabel = label,
-                dstIpStr = dstIpStr,
-                domain = cachedDomain,
-                deferredSniCheck = deferSni,
-                channel = channel,
-                selectionKey = null,
-                state = TcpState.CONNECTING,
-                ep = TcpClientEndpoint(
-                    ipVersion = pkt.ipVersion,
-                    clientIp = pkt.srcIp,
-                    clientPort = pkt.srcPort,
-                    serverIp = pkt.dstIp,
-                    serverPort = pkt.dstPort,
-                    clientIsn = pkt.tcpSeq,
-                    serverIsn = serverInitialSeq,
-                    initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384)
-                )
-            )
-            session.selectionKey = channel.register(selector, SelectionKey.OP_CONNECT, session)
-            tcpSessions[key] = session
-
-            if (!deferSni) {
-                counters.allowedPackets.incrementAndGet()
-                recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, true, eval.reason, netCtx)
-            }
-            return
-        }
-
-        existing.lastActivityMs = System.currentTimeMillis()
-        // Duplicate SYN while connecting/established: re-ACK if established
-        if ((flags and PacketParser.TCP_SYN) != 0) {
-            return
-        }
+        session.lastActivityMs = System.currentTimeMillis()
+        // A duplicate SYN while connecting/established carries nothing new.
+        if ((flags and PacketParser.TCP_SYN) != 0) return
 
         if ((flags and PacketParser.TCP_ACK) != 0) {
             // Tracks the real receive window (including 0) and moves the ACK pointer forward only
             // (modular compare), so stale/duplicate ACKs are ignored.
-            existing.ep.onClientAck(pkt.tcpAck, pkt.tcpWindow)
+            session.ep.onClientAck(pkt.tcpAck, pkt.tcpWindow)
             // Re-enable OP_READ if the client window / TUN queue have room again
-            resumeReadIfPossible(existing)
+            resumeReadIfPossible(session)
         }
 
-        if (pkt.payloadLength > 0) {
-            // Check sequence number to ignore retransmissions cleanly
-            if (existing.ep.acceptPayload(pkt.tcpSeq, pkt.payloadLength)) {
-                counters.bytesForwarded.addAndGet(pkt.payloadLength.toLong())
+        if (pkt.payloadLength > 0 && !acceptClientPayload(session, pkt, rawData, selector, tcpSessions)) return
+        if ((flags and PacketParser.TCP_FIN) != 0) acceptClientFin(session, pkt, tcpSessions)
+    }
 
-                val buf = ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength)
-                existing.outboundQueue.addLast(buf)
+    /** First packet of a flow: decide on the SYN, then open the protected upstream socket. */
+    private fun openTcpFlow(
+        pkt: PacketParser.ParsedPacket,
+        key: SessionKey,
+        selector: Selector,
+        tcpSessions: HashMap<SessionKey, TcpSession>
+    ) {
+        val flags = pkt.tcpFlags
+        if ((flags and PacketParser.TCP_SYN) == 0 || (flags and PacketParser.TCP_ACK) != 0) {
+            // Unknown non-SYN TCP packet: reset cleanly
+            sendTcpReset(pkt)
+            return
+        }
+        if (tcpSessions.size >= MAX_TCP_SESSIONS) {
+            // Resource guard: refuse new connections instead of exhausting file descriptors.
+            sendTcpReset(pkt)
+            return
+        }
 
-                if (existing.deferredSniCheck) {
-                    val inspectBuf = existing.sniBuffer ?: ByteArrayOutputStream(2048).also { existing.sniBuffer = it }
-                    val remainingCap = (PayloadSniffer.MAX_INSPECT_BYTES - inspectBuf.size()).coerceAtLeast(0)
-                    if (remainingCap > 0) {
-                        inspectBuf.write(rawData, pkt.payloadOffset, minOf(pkt.payloadLength, remainingCap))
-                    }
-                    val accumulated = inspectBuf.toByteArray()
+        val uid = resolveUid(PacketParser.PROTO_TCP, pkt)
+        val pkg = repository.resolvePackageForUid(uid)
+        val label = repository.resolveLabelForUid(uid, pkg)
+        val dstIpStr = pkt.dstAddress.hostAddress ?: ""
+        val cachedDomain = ipToDomainCache[dstIpStr]
+        val netCtx = networkDetector.getCurrentContext()
 
-                    var extractedHost: String? = null
-                    var extractedHttpPath: String? = null
-                    var tlsDetected = false
-                    when (pkt.dstPort) {
-                        443 -> {
-                            extractedHost = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
-                            tlsDetected = extractedHost != null
-                        }
-                        80 -> {
-                            val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
-                            extractedHost = hp?.first
-                            extractedHttpPath = hp?.second
-                        }
-                        else -> {
-                            val tls = PacketParser.extractTlsSni(accumulated, 0, accumulated.size)
-                            if (tls != null) {
-                                extractedHost = tls
-                                tlsDetected = true
-                            } else {
-                                val hp = PacketParser.extractHttpHostAndPath(accumulated, 0, accumulated.size)
-                                extractedHost = hp?.first
-                                extractedHttpPath = hp?.second
-                            }
-                        }
-                    }
+        val eval = repository.ruleEvaluator.evaluate(
+            packageName = pkg,
+            domain = cachedDomain,
+            destinationPort = pkt.dstPort,
+            isTcpSynPhase = true,
+            networkContext = netCtx
+        )
 
-                    val needMoreBytes = extractedHost == null && PayloadSniffer.isIncompleteTlsOrHttpHeader(accumulated)
-                    if (needMoreBytes) {
-                        // ACK current fragment so client sends remaining ClientHello/HTTP bytes,
-                        // while holding outboundQueue from reaching the upstream server.
-                        sendTcpAck(existing)
-                        return
-                    }
+        // 80/443 are always inspected. Other ports are inspected only when the (DNS-learned) host has a path rule,
+        // so server-first protocols and unrelated traffic are never delayed or decrypted.
+        val filtered = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER
+        val inspectContent = filtered && (
+            pkt.dstPort == 443 || pkt.dstPort == 80 ||
+                repository.ruleEvaluator.hostHasPathRule(pkg, cachedDomain, netCtx)
+            )
 
-                    existing.deferredSniCheck = false
-                    existing.sniBuffer = null
-                    if (extractedHost == null) {
-                        extractedHost = existing.domain
-                    } else {
-                        existing.domain = extractedHost
-                    }
+        // A BLOCK on an inspected flow is deferred to the content stage, where the real host is known.
+        if (eval.verdict == FlowVerdict.BLOCK && !inspectContent) {
+            counters.blockedPackets.incrementAndGet()
+            sendTcpReset(pkt)
+            recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, false, eval.reason, netCtx)
+            return
+        }
+        val deferDecision = eval.verdict == FlowVerdict.DEFER_FOR_SNI || inspectContent
 
-                    val netCtx = networkDetector.getCurrentContext()
-                    val eval = repository.ruleEvaluator.evaluate(
-                        packageName = existing.packageName,
-                        domain = existing.domain,
-                        destinationPort = pkt.dstPort,
-                        isTcpSynPhase = false,
-                        networkContext = netCtx,
-                        path = extractedHttpPath,
-                        isTlsTraffic = tlsDetected
-                    )
-                    if (eval.verdict == FlowVerdict.BLOCK) {
-                        counters.blockedPackets.incrementAndGet()
-                        val logTarget = if (extractedHttpPath != null && existing.domain != null) {
-                            "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
-                        } else {
-                            existing.domain
-                        }
-                        recordLog(
-                            existing.uid, existing.packageName, existing.appLabel,
-                            existing.dstIpStr, pkt.dstPort, "TCP", logTarget,
-                            false, eval.reason, netCtx
-                        )
-                        closeTcpSession(existing, tcpSessions, sendRst = true)
-                        return
-                    }
+        val channel = openProtectedChannel(pkt) ?: run {
+            sendTcpReset(pkt)
+            return
+        }
 
-                    if (eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH && existing.domain != null) {
-                        val sniHost = existing.domain!!
-                        var localPort = -1
-                        var proxyRef: HttpsPathInspectionProxy? = null
-                        val handedOff = runCatching {
-                            val proxy = ensureHttpsProxyStarted()
-                            proxyRef = proxy
-                            val loopChannel = SocketChannel.open().apply {
-                                configureBlocking(false)
-                                socket().tcpNoDelay = true
-                                bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                            }
-                            localPort = (loopChannel.localAddress as InetSocketAddress).port
-                            proxy.registerPendingTarget(
-                                clientLoopbackPort = localPort,
-                                target = HttpsPathInspectionProxy.MitmTarget(
-                                    uid = existing.uid,
-                                    packageName = existing.packageName,
-                                    appLabel = existing.appLabel,
-                                    dstAddress = pkt.dstAddress,
-                                    dstIpStr = existing.dstIpStr,
-                                    dstPort = pkt.dstPort,
-                                    sniHost = sniHost,
-                                    netCtx = netCtx
-                                )
-                            )
-                            loopChannel.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), proxy.proxyPort))
+        val session = TcpSession(
+            key = key,
+            uid = uid,
+            packageName = pkg,
+            appLabel = label,
+            dstIpStr = dstIpStr,
+            domain = cachedDomain,
+            deferredSniCheck = deferDecision,
+            channel = channel,
+            selectionKey = null,
+            state = TcpState.CONNECTING,
+            ep = TcpClientEndpoint(
+                ipVersion = pkt.ipVersion,
+                clientIp = pkt.srcIp,
+                clientPort = pkt.srcPort,
+                serverIp = pkt.dstIp,
+                serverPort = pkt.dstPort,
+                clientIsn = pkt.tcpSeq,
+                serverIsn = System.nanoTime() and 0x7FFFFFFFL,
+                initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384)
+            )
+        )
+        session.selectionKey = channel.register(selector, SelectionKey.OP_CONNECT, session)
+        tcpSessions[key] = session
 
-                            existing.selectionKey?.cancel()
-                            runCatching { existing.channel.close() }
-                            existing.channel = loopChannel
-                            existing.isMitmSession = true
-                            existing.state = TcpState.MITM_CONNECTING
-                            existing.selectionKey = loopChannel.register(selector, SelectionKey.OP_CONNECT, existing)
-                            true
-                        }.getOrElse {
-                            if (localPort > 0) proxyRef?.removePendingTarget(localPort)
-                            false
-                        }
+        if (!deferDecision) {
+            counters.allowedPackets.incrementAndGet()
+            recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, true, eval.reason, netCtx)
+        }
+    }
 
-                        if (!handedOff) {
-                            counters.blockedPackets.incrementAndGet()
-                            recordLog(
-                                existing.uid, existing.packageName, existing.appLabel,
-                                existing.dstIpStr, pkt.dstPort, "HTTPS", sniHost,
-                                false, "שגיאה בהפעלת בדיקת נתיב מוצפנת ($sniHost)", netCtx
-                            )
-                            closeTcpSession(existing, tcpSessions, sendRst = true)
-                            return
-                        }
+    /** Non-blocking upstream socket, protected so it does not route back into our own TUN. Null on failure. */
+    private fun openProtectedChannel(pkt: PacketParser.ParsedPacket): SocketChannel? {
+        var opened: SocketChannel? = null
+        return try {
+            SocketChannel.open().also { opened = it }.apply {
+                configureBlocking(false)
+                socket().tcpNoDelay = true
+                if (!vpnService.protect(socket())) throw java.io.IOException("protect() failed")
+                connect(InetSocketAddress(pkt.dstAddress, pkt.dstPort))
+            }
+        } catch (_: Exception) {
+            runCatching { opened?.close() }
+            null
+        }
+    }
 
-                        sendTcpAck(existing)
-                        return
-                    }
+    /**
+     * Queues the client's payload for the upstream, runs the content-stage decision while one is pending and ACKs.
+     * Returns false when the rest of the packet (a FIN) must not be processed any more.
+     */
+    private fun acceptClientPayload(
+        session: TcpSession,
+        pkt: PacketParser.ParsedPacket,
+        rawData: ByteArray,
+        selector: Selector,
+        tcpSessions: HashMap<SessionKey, TcpSession>
+    ): Boolean {
+        // Sequence check ignores retransmissions cleanly; re-ACK with the expected seq.
+        if (!session.ep.acceptPayload(pkt.tcpSeq, pkt.payloadLength)) {
+            sendTcpAck(session)
+            return true
+        }
+        counters.bytesForwarded.addAndGet(pkt.payloadLength.toLong())
+        session.outboundQueue.addLast(ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength))
 
-                    counters.allowedPackets.incrementAndGet()
-                    val allowLogTarget = if (extractedHttpPath != null && existing.domain != null) {
-                        "${existing.domain}${RuleEvaluator.normalizeRequestPath(extractedHttpPath)}"
-                    } else {
-                        existing.domain
-                    }
+        if (session.deferredSniCheck) {
+            val buffer = session.sniBuffer ?: ByteArrayOutputStream(2048).also { session.sniBuffer = it }
+            val room = (PayloadSniffer.MAX_INSPECT_BYTES - buffer.size()).coerceAtLeast(0)
+            if (room > 0) buffer.write(rawData, pkt.payloadOffset, minOf(pkt.payloadLength, room))
+
+            val sniffed = FlowSniffer.inspect(pkt.dstPort, buffer.toByteArray())
+            if (sniffed.needMoreBytes) {
+                // ACK the fragment so the client sends the rest of the ClientHello / HTTP head, while the
+                // queued bytes are held back from the upstream.
+                sendTcpAck(session)
+                return false
+            }
+            session.deferredSniCheck = false
+            session.sniBuffer = null
+            sniffed.host?.let { session.domain = it }
+            if (!decideDeferredFlow(session, pkt, sniffed, selector, tcpSessions)) return false
+        } else {
+            counters.allowedPackets.incrementAndGet()
+        }
+
+        val sk = session.selectionKey
+        if (sk != null && sk.isValid && !session.deferredSniCheck &&
+            session.state != TcpState.CONNECTING && session.state != TcpState.MITM_CONNECTING
+        ) {
+            sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
+        }
+        // Acknowledge received payload immediately to the TUN client
+        sendTcpAck(session)
+        return true
+    }
+
+    /** Content-stage verdict once the real host/path is known. Returns false when the session was closed or handed off. */
+    private fun decideDeferredFlow(
+        session: TcpSession,
+        pkt: PacketParser.ParsedPacket,
+        sniffed: FlowSniffer.Result,
+        selector: Selector,
+        tcpSessions: HashMap<SessionKey, TcpSession>
+    ): Boolean {
+        val netCtx = networkDetector.getCurrentContext()
+        val eval = repository.ruleEvaluator.evaluate(
+            packageName = session.packageName,
+            domain = session.domain,
+            destinationPort = pkt.dstPort,
+            isTcpSynPhase = false,
+            networkContext = netCtx,
+            path = sniffed.path,
+            isTlsTraffic = sniffed.isTls
+        )
+        val target = FlowSniffer.logTarget(session.domain, sniffed.path)
+
+        when {
+            eval.verdict == FlowVerdict.BLOCK -> {
+                counters.blockedPackets.incrementAndGet()
+                recordLog(
+                    session.uid, session.packageName, session.appLabel,
+                    session.dstIpStr, pkt.dstPort, "TCP", target, false, eval.reason, netCtx
+                )
+                closeTcpSession(session, tcpSessions, sendRst = true)
+                return false
+            }
+            eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH && session.domain != null -> {
+                val sniHost = session.domain!!
+                if (!handOffToInspectionProxy(session, pkt, sniHost, netCtx, selector)) {
+                    counters.blockedPackets.incrementAndGet()
                     recordLog(
-                        existing.uid, existing.packageName, existing.appLabel,
-                        existing.dstIpStr, pkt.dstPort, "TCP", allowLogTarget,
-                        true, eval.reason, netCtx
+                        session.uid, session.packageName, session.appLabel,
+                        session.dstIpStr, pkt.dstPort, "HTTPS", sniHost,
+                        false, "שגיאה בהפעלת בדיקת נתיב מוצפנת ($sniHost)", netCtx
                     )
-                } else {
-                    counters.allowedPackets.incrementAndGet()
+                    closeTcpSession(session, tcpSessions, sendRst = true)
+                    return false
                 }
-
-                val sk = existing.selectionKey
-                if (sk != null && sk.isValid && !existing.deferredSniCheck &&
-                    existing.state != TcpState.CONNECTING && existing.state != TcpState.MITM_CONNECTING
-                ) {
-                    sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
-                }
-
-                // Acknowledge received payload immediately to TUN client
-                sendTcpAck(existing)
-            } else {
-                // Out-of-order / retransmission: re-send ACK with expected seq
-                sendTcpAck(existing)
+                sendTcpAck(session)
+                return false
             }
         }
 
-        if ((flags and PacketParser.TCP_FIN) != 0) {
-            // The FIN occupies the sequence number right after this segment's payload (already accepted above).
-            when (existing.ep.onClientFin(pkt.tcpSeq, pkt.payloadLength)) {
-                TcpClientEndpoint.FinResult.ACCEPTED -> {
-                    sendTcpAck(existing)
-                    if (existing.state == TcpState.SERVER_FIN) {
-                        // Both directions are done. If upload data is still queued, handleTcpKey closes
-                        // the session right after the queue is flushed.
-                        if (existing.outboundQueue.isEmpty()) {
-                            closeTcpSession(existing, tcpSessions, sendRst = false)
-                        }
-                    } else {
-                        // Keep CONNECTING/MITM_CONNECTING states intact (finishConnect honours the flag).
-                        if (existing.state == TcpState.ESTABLISHED) existing.state = TcpState.CLIENT_FIN
-                        // Don't cut the upload short: shut down only after the queue is flushed.
-                        maybeShutdownUpstreamOutput(existing)
-                    }
-                }
-                TcpClientEndpoint.FinResult.DUPLICATE -> sendTcpAck(existing)
-                TcpClientEndpoint.FinResult.IGNORED -> Unit
+        counters.allowedPackets.incrementAndGet()
+        recordLog(
+            session.uid, session.packageName, session.appLabel,
+            session.dstIpStr, pkt.dstPort, "TCP", target, true, eval.reason, netCtx
+        )
+        return true
+    }
+
+    /**
+     * Swaps the upstream leg of an established client connection for a loopback connection to the selective
+     * HTTPS inspection proxy. Returns false (nothing changed) when the proxy could not be set up.
+     */
+    private fun handOffToInspectionProxy(
+        session: TcpSession,
+        pkt: PacketParser.ParsedPacket,
+        sniHost: String,
+        netCtx: com.example.data.model.NetworkContext,
+        selector: Selector
+    ): Boolean {
+        var localPort = -1
+        var proxyRef: HttpsPathInspectionProxy? = null
+        return runCatching {
+            val proxy = ensureHttpsProxyStarted()
+            proxyRef = proxy
+            val loopChannel = SocketChannel.open().apply {
+                configureBlocking(false)
+                socket().tcpNoDelay = true
+                bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
             }
+            localPort = (loopChannel.localAddress as InetSocketAddress).port
+            proxy.registerPendingTarget(
+                clientLoopbackPort = localPort,
+                target = HttpsPathInspectionProxy.MitmTarget(
+                    uid = session.uid,
+                    packageName = session.packageName,
+                    appLabel = session.appLabel,
+                    dstAddress = pkt.dstAddress,
+                    dstIpStr = session.dstIpStr,
+                    dstPort = pkt.dstPort,
+                    sniHost = sniHost,
+                    netCtx = netCtx
+                )
+            )
+            loopChannel.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), proxy.proxyPort))
+
+            session.selectionKey?.cancel()
+            runCatching { session.channel.close() }
+            session.channel = loopChannel
+            session.isMitmSession = true
+            session.state = TcpState.MITM_CONNECTING
+            session.selectionKey = loopChannel.register(selector, SelectionKey.OP_CONNECT, session)
+            true
+        }.getOrElse {
+            if (localPort > 0) proxyRef?.removePendingTarget(localPort)
+            false
+        }
+    }
+
+    private fun acceptClientFin(
+        session: TcpSession,
+        pkt: PacketParser.ParsedPacket,
+        tcpSessions: HashMap<SessionKey, TcpSession>
+    ) {
+        // The FIN occupies the sequence number right after this segment's payload (already accepted above).
+        when (session.ep.onClientFin(pkt.tcpSeq, pkt.payloadLength)) {
+            TcpClientEndpoint.FinResult.ACCEPTED -> {
+                sendTcpAck(session)
+                if (session.state == TcpState.SERVER_FIN) {
+                    // Both directions are done. If upload data is still queued, handleTcpKey closes
+                    // the session right after the queue is flushed.
+                    if (session.outboundQueue.isEmpty()) closeTcpSession(session, tcpSessions, sendRst = false)
+                } else {
+                    // Keep CONNECTING/MITM_CONNECTING states intact (finishConnect honours the flag).
+                    if (session.state == TcpState.ESTABLISHED) session.state = TcpState.CLIENT_FIN
+                    // Don't cut the upload short: shut down only after the queue is flushed.
+                    maybeShutdownUpstreamOutput(session)
+                }
+            }
+            TcpClientEndpoint.FinResult.DUPLICATE -> sendTcpAck(session)
+            TcpClientEndpoint.FinResult.IGNORED -> Unit
         }
     }
 
