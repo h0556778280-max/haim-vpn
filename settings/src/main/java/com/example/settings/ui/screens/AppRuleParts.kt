@@ -37,6 +37,10 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -190,6 +194,7 @@ internal fun AppRuleDetailSheet(
     icon: Drawable?,
     appDomainRules: List<DomainRuleEntity>,
     onDismiss: () -> Unit,
+    onResetToDefault: () -> Unit,
     onUpdateRule: (
         defaultAction: AppRuleAction?,
         wifiAction: AppRuleAction?,
@@ -211,6 +216,32 @@ internal fun AppRuleDetailSheet(
     var newMatchMode by remember { mutableStateOf(DomainMatchMode.FLEXIBLE) }
     var newIncludeSubpaths by remember { mutableStateOf(true) }
     val hasPathInput = remember(newDomainText) { inputContainsUrlPath(newDomainText) }
+    var confirmReset by remember { mutableStateOf(false) }
+    val hasCustomSettings = item.rule != null || appDomainRules.isNotEmpty()
+
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            title = { Text("חזרה להגדרות ברירת מחדל") },
+            text = {
+                Text(
+                    "כל ההגדרות האישיות של ${item.app.label} יימחקו: פעולות לפי רשת, מצב סינון כתובות וכתובות אישיות " +
+                        "(${appDomainRules.size}). האפליקציה תחזור להתנהג לפי ברירות המחדל הכלליות."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmReset = false
+                        onResetToDefault()
+                        onDismiss()
+                    },
+                    modifier = Modifier.testTag("confirm_reset_app_btn")
+                ) { Text("אפס") }
+            },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("ביטול") } }
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -245,6 +276,22 @@ internal fun AppRuleDetailSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary
             )
+
+            if (hasCustomSettings) {
+                OutlinedButton(
+                    onClick = { confirmReset = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("reset_app_to_default_btn")
+                ) { Text("חזרה להגדרות ברירת מחדל") }
+            } else {
+                Text(
+                    text = "האפליקציה על ברירת מחדל: לא הוגדרו לה הגדרות אישיות.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             ConditionRow("ברירת מחדל", rule.defaultAction, listOf(AppRuleAction.ALLOW, AppRuleAction.DOMAIN_FILTER, AppRuleAction.BLOCK)) {
                 onUpdateRule(it, null, null, null, null, null)

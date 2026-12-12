@@ -160,6 +160,10 @@ class FirewallRepository(
         )
     }
 
+    /** Back to defaults: the app's own rule, its per-app domain rules and its recorded signature are removed. */
+    suspend fun resetAppToDefault(packageName: String) =
+        withContext(Dispatchers.IO) { dao.resetPackageRulesToDefault(packageName) }
+
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) =
         withContext(Dispatchers.IO) { appRules.applyToAllSystemApps(action) }
 

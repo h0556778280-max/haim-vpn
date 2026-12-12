@@ -54,6 +54,12 @@ class AppFilterTest {
         assertEquals(listOf("com.user.wifi"), result.map { it.app.packageName })
     }
 
+    @Test fun defaultTabListsOnlyAppsWithoutAnyRule() {
+        val configured = app("com.user.cfg", rule = AppRuleEntity("com.user.cfg"))
+        val result = AppFilter.apply(listOf(configured, app("com.user.fresh")), "", AppFilterTab.DEFAULT, false)
+        assertEquals(listOf("com.user.fresh"), result.map { it.app.packageName })
+    }
+
     @Test fun unattributedTrafficIsAlwaysVisibleAndPinnedFirst() {
         val noApp = app(UNATTRIBUTED_PACKAGE, "תעבורה ללא אפליקציה", system = true)
         val list = listOf(apps[0], noApp)

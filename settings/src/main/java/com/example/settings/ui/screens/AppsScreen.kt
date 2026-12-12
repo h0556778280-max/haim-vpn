@@ -43,6 +43,7 @@ fun AppsScreen(
         etrogAction: AppRuleAction?,
         domainFilterMode: DomainFilterMode?
     ) -> Unit,
+    onResetAppToDefault: (String) -> Unit,
     onAddAppDomainRule: (String, DomainListType, ConditionScope, DomainMatchMode, String, Boolean) -> Unit,
     onSetDomainRuleMatchMode: (Long, DomainMatchMode) -> Unit,
     onSetDomainRuleIncludeSubpaths: (Long, Boolean) -> Unit,
@@ -121,6 +122,7 @@ fun AppsScreen(
             icon = getAppIcon(pkg),
             appDomainRules = state.domainRules.filter { it.packageName == pkg },
             onDismiss = { editingAppPkg = null },
+            onResetToDefault = { onResetAppToDefault(pkg) },
             onUpdateRule = { def, wifi, cell, nf, et, mode ->
                 onUpdateAppRuleFields(pkg, def, wifi, cell, nf, et, mode)
             },

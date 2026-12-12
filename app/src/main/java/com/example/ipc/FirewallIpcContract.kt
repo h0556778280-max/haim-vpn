@@ -33,6 +33,7 @@ object FirewallIpcContract {
     const val METHOD_UPDATE_APP_RULE_FIELDS = "update_app_rule_fields"
     const val METHOD_APPLY_ALL_SYSTEM_APPS = "apply_all_system_apps"
     const val METHOD_RESET_SYSTEM_APPS = "reset_system_apps"
+    const val METHOD_RESET_APP_RULE = "reset_app_rule"
     const val METHOD_ADD_DOMAIN_RULE = "add_domain_rule"
     const val METHOD_ADD_DOMAIN_RULES_BULK = "add_domain_rules_bulk"
     const val METHOD_SET_DOMAIN_RULE_ENABLED = "set_domain_rule_enabled"

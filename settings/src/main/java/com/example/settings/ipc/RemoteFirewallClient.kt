@@ -322,6 +322,12 @@ class RemoteFirewallClient(private val context: Context) {
         }
     }
 
+    suspend fun resetAppToDefault(packageName: String) {
+        command(FirewallIpcContract.METHOD_RESET_APP_RULE, Table.APP_RULES, Table.DOMAIN_RULES, Table.SIGNATURES) {
+            putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
+        }
+    }
+
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) {
         command(FirewallIpcContract.METHOD_APPLY_ALL_SYSTEM_APPS, Table.STATUS, Table.APP_RULES) {
             putString(FirewallIpcContract.KEY_ACTION, action.name)

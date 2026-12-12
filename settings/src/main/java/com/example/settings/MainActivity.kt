@@ -222,6 +222,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             getAppIcon = viewModel::getAppIcon,
                             onSetAppDefaultAction = viewModel::setAppDefaultAction,
                             onUpdateAppRuleFields = viewModel::updateAppRuleFields,
+                            onResetAppToDefault = viewModel::resetAppToDefault,
                             onAddAppDomainRule = { pattern, listType, scope, matchMode, pkg, inc ->
                                 viewModel.addDomainRule(pattern, listType, scope, matchMode, pkg, inc)
                             },

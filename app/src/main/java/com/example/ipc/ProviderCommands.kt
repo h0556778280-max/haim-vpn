@@ -119,6 +119,12 @@ internal object ProviderCommands {
         FirewallIpcContract.METHOD_APPLY_ALL_SYSTEM_APPS to command(appRules + status) {
             enumArg<AppRuleAction>(FirewallIpcContract.KEY_ACTION)?.let { container.repository.applyActionToAllSystemApps(it) }
         },
+        FirewallIpcContract.METHOD_RESET_APP_RULE to command(
+            appAndDomainRules + listOf(FirewallIpcContract.URI_SIGNATURES)
+        ) {
+            string(FirewallIpcContract.KEY_PACKAGE_NAME)?.takeIf { it.isNotBlank() }
+                ?.let { container.repository.resetAppToDefault(it) }
+        },
         FirewallIpcContract.METHOD_RESET_SYSTEM_APPS to command(appRules + status) {
             container.repository.resetSystemAppsToDefault(
                 enumArg<AppRuleAction>(FirewallIpcContract.KEY_ACTION) ?: AppRuleAction.BLOCK

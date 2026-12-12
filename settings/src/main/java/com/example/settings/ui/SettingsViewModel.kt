@@ -206,6 +206,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun applyActionToAllSystemApps(action: AppRuleAction) = command { it.applyActionToAllSystemApps(action) }
 
+    fun resetAppToDefault(packageName: String) =
+        command { it.resetAppToDefault(packageName) }
+
     fun resetSystemAppsToDefault(defaultAction: AppRuleAction) =
         command { it.resetSystemAppsToDefault(defaultAction) }
 

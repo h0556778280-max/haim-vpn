@@ -5,6 +5,7 @@ import com.example.settings.ui.AppWithRule
 
 internal enum class AppFilterTab(val label: String) {
     ALL("הכל"),
+    DEFAULT("ברירת מחדל"),
     SYSTEM("אפליקציות מערכת"),
     BLOCKED("חסומות"),
     DOMAIN_FILTER("סינון כתובות"),
@@ -43,6 +44,8 @@ internal object AppFilter {
 
     private fun matchesTab(item: AppWithRule, tab: AppFilterTab) = when (tab) {
         AppFilterTab.ALL, AppFilterTab.SYSTEM -> true
+        // Never configured: no rule of its own, so only the global defaults apply.
+        AppFilterTab.DEFAULT -> item.rule == null
         AppFilterTab.BLOCKED -> item.effectiveActionNow == AppRuleAction.BLOCK
         AppFilterTab.DOMAIN_FILTER -> item.effectiveActionNow == AppRuleAction.DOMAIN_FILTER
         AppFilterTab.CUSTOM -> item.rule?.hasTransportOverride() == true
