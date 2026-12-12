@@ -100,6 +100,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val backupFeedback by viewModel.backupFeedback.collectAsStateWithLifecycle()
     val pendingImport by viewModel.pendingImport.collectAsStateWithLifecycle()
+    val isRefreshingSignatures by viewModel.isRefreshingSignatures.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -213,7 +214,9 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onSetDefaultSystemAppAction = viewModel::setDefaultSystemAppAction,
                             onSetGlobalDomainMode = viewModel::setGlobalDomainMode,
                             onSetManualProvider = viewModel::setManualProviderOverride,
-                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection
+                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection,
+                            isRefreshingSignatures = isRefreshingSignatures,
+                            onRefreshSignatures = viewModel::refreshSignatures
                         )
                     }
                     composable(ROUTE_APPS) {

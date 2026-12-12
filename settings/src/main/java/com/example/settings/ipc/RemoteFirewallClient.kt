@@ -322,6 +322,10 @@ class RemoteFirewallClient(private val context: Context) {
         }
     }
 
+    suspend fun refreshAllSignatures() {
+        command(FirewallIpcContract.METHOD_REFRESH_SIGNATURES, Table.APP_RULES, Table.DOMAIN_RULES, Table.SIGNATURES, Table.LOGS) {}
+    }
+
     suspend fun resetAppToDefault(packageName: String) {
         command(FirewallIpcContract.METHOD_RESET_APP_RULE, Table.APP_RULES, Table.DOMAIN_RULES, Table.SIGNATURES) {
             putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)

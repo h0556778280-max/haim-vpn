@@ -108,6 +108,10 @@ class FirewallRepository(
         }
     }
 
+    /** Manual refresh: re-verifies the signature of every app that has rules, even ones not updated since. */
+    suspend fun refreshAllSignatures() =
+        withContext(Dispatchers.IO) { signatures.reconcileAll(recordMissing = true, force = true) }
+
     suspend fun onPackageUninstalled(packageName: String) = withContext(Dispatchers.IO) {
         // Keep AppRuleEntity, per-app DomainRuleEntity, and AppSignatureEntity untouched!
         // When reinstalled later, same signature keeps rules and different signature resets them.

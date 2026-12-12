@@ -108,6 +108,9 @@ internal object UiStateAssembler {
  */
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     private val client = RemoteFirewallClient(application)
+    private val _isRefreshingSignatures = MutableStateFlow(false)
+    val isRefreshingSignatures: StateFlow<Boolean> = _isRefreshingSignatures.asStateFlow()
+
     private val _isRefreshingApps = MutableStateFlow(false)
 
     private val _backupFeedback = MutableStateFlow<BackupFeedback?>(null)
@@ -263,6 +266,19 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setAutoProbe(enabled: Boolean) = command { it.setAutoProbe(enabled) }
 
     fun setManualProviderOverride(provider: FilterProvider?) = command { it.setManualProviderOverride(provider) }
+
+    /** Manual re-verification of every recorded signature (the automatic checks are event driven). */
+    fun refreshSignatures() {
+        if (_isRefreshingSignatures.value) return
+        viewModelScope.launch {
+            _isRefreshingSignatures.value = true
+            try {
+                client.refreshAllSignatures()
+            } finally {
+                _isRefreshingSignatures.value = false
+            }
+        }
+    }
 
     fun setAdvancedSignatureProtection(enabled: Boolean) = command { it.setAdvancedSignatureProtection(enabled) }
 

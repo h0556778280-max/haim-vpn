@@ -82,6 +82,8 @@ fun DashboardScreen(
     onSetGlobalDomainMode: (DomainFilterMode) -> Unit,
     onSetManualProvider: (FilterProvider?) -> Unit,
     onSetAdvancedSignatureProtection: (Boolean) -> Unit,
+    isRefreshingSignatures: Boolean,
+    onRefreshSignatures: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val vpnActive = state.vpnStats.isRunning
@@ -107,7 +109,7 @@ fun DashboardScreen(
             VpnStatusCard(state, accentColor, vpnActive, onOpenVpnApp, onOpenVpnSystemSettings)
             NetworkDetectionCard(state, onProbeNetwork, onSetManualProvider)
             GlobalPolicyCard(state, onSetDefaultNewAppAction, onSetDefaultSystemAppAction, onSetGlobalDomainMode)
-            SignatureProtectionCard(state, onSetAdvancedSignatureProtection)
+            SignatureProtectionCard(state, onSetAdvancedSignatureProtection, isRefreshingSignatures, onRefreshSignatures)
         }
     }
 }

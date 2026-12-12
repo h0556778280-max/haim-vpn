@@ -567,7 +567,9 @@ internal fun GlobalPolicyCard(
 @Composable
 internal fun SignatureProtectionCard(
     state: FirewallUiState,
-    onSetAdvancedSignatureProtection: (Boolean) -> Unit
+    onSetAdvancedSignatureProtection: (Boolean) -> Unit,
+    isRefreshingSignatures: Boolean,
+    onRefreshSignatures: () -> Unit
 ) {
     // 4. Advanced Signature Protection Card
     Card(
@@ -623,6 +625,23 @@ internal fun SignatureProtectionCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (state.settings.advancedSignatureProtection) {
+                OutlinedButton(
+                    onClick = onRefreshSignatures,
+                    enabled = !isRefreshingSignatures,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("refresh_signatures_btn")
+                ) {
+                    Text(if (isRefreshingSignatures) "מרענן חתימות..." else "רענן חתימות עכשיו")
+                }
+                Text(
+                    text = "הבדיקה האוטומטית פועלת בעת התקנה, עדכון והסרה של אפליקציה. הרענון הידני בודק מחדש את החתימה של כל האפליקציות עם הגדרות.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

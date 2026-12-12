@@ -80,7 +80,8 @@ class SignatureGuard(
         }
     }
 
-    suspend fun reconcileAll(recordMissing: Boolean = true) = withContext(Dispatchers.IO) {
+    /** [force] re-reads every signature, ignoring the "not updated since last check" shortcut (manual refresh). */
+    suspend fun reconcileAll(recordMissing: Boolean = true, force: Boolean = false) = withContext(Dispatchers.IO) {
         signatureMutex.withLock {
             val settings = settingsRepository.settingsFlow.first()
             if (!settings.advancedSignatureProtection) return@withLock
@@ -106,7 +107,7 @@ class SignatureGuard(
 
             for (pkg in configuredPackages) {
                 // Sweeps skip packages that were not updated since their last check; real changes arrive as events.
-                reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings, useStamp = true)
+                reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings, useStamp = !force)
             }
         }
     }
