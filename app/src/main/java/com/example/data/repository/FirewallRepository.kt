@@ -1,7 +1,6 @@
 package com.example.data.repository
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import com.example.data.backup.FirewallBackupCodec
 import com.example.data.db.AppRuleEntity
@@ -14,9 +13,7 @@ import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
-import com.example.data.model.FilterProvider
 import com.example.data.model.InstalledAppInfo
-import com.example.data.model.NetworkTransport
 import com.example.data.preferences.FirewallSettings
 import com.example.data.preferences.SettingsRepository
 import com.example.domain.RuleEvaluator
@@ -41,14 +38,14 @@ class FirewallRepository(
     val ruleEvaluator: RuleEvaluator
 ) {
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val packageManager: PackageManager = context.packageManager
 
     private val inventory = AppInventory(context)
     val installedApps: StateFlow<List<InstalledAppInfo>> = inventory.apps
-    private val latestAppRulesMap = ConcurrentHashMap<String, AppRuleEntity>()
     private val signatures = SignatureGuard(
         context, dao, settingsRepository, ruleEvaluator, inventory, repoScope
-    ) { latestAppRulesMap.remove(it) }
+    ) { appRules.latest.remove(it) }
+    private val appRules = AppRuleStore(dao, settingsRepository, ruleEvaluator, inventory, signatures)
+    private val domainRules = DomainRuleStore(dao, ruleEvaluator, appRules, signatures)
 
     val appRulesFlow: Flow<List<AppRuleEntity>> = dao.observeAllAppRules()
     val domainRulesFlow: Flow<List<DomainRuleEntity>> = dao.observeAllDomainRules()
@@ -62,8 +59,8 @@ class FirewallRepository(
             dao.observeAllAppRules().collect { list ->
                 // Update in place (no clear()) so readers never observe an empty map mid-refresh.
                 val fresh = list.associateBy { it.packageName }
-                latestAppRulesMap.keys.retainAll(fresh.keys)
-                latestAppRulesMap.putAll(fresh)
+                appRules.latest.keys.retainAll(fresh.keys)
+                appRules.latest.putAll(fresh)
             }
         }
         repoScope.launch {
@@ -77,14 +74,11 @@ class FirewallRepository(
                 dao.observeAllAppRules(),
                 dao.observeAllDomainRules(),
                 inventory.apps
-            ) { settings, appRules, domainRules, apps ->
-                val systemPkgs = apps.asSequence()
-                    .filter { it.isSystemApp }
-                    .map { it.packageName }
-                    .toSet()
-                Quad(settings, appRules, domainRules, systemPkgs)
-            }.collect { (settings, appRules, domainRules, systemPkgs) ->
-                ruleEvaluator.updateSnapshot(settings, appRules, domainRules, systemPkgs)
+            ) { settings, appRuleList, domainRuleList, apps ->
+                val systemPkgs = apps.asSequence().filter { it.isSystemApp }.map { it.packageName }.toSet()
+                Quad(settings, appRuleList, domainRuleList, systemPkgs)
+            }.collect { (settings, appRuleList, domainRuleList, systemPkgs) ->
+                ruleEvaluator.updateSnapshot(settings, appRuleList, domainRuleList, systemPkgs)
             }
         }
         repoScope.launch {
@@ -147,25 +141,11 @@ class FirewallRepository(
 
     private fun clearRuntimeCachesForPackage(packageName: String) = inventory.forget(packageName)
 
-    suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) {
-        withContext(Dispatchers.IO) {
-            val currentRule = getOrCreateRule(packageName)
-            dao.upsertAppRule(
-                currentRule.copy(
-                    defaultAction = action,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            signatures.recordIfEnabled(packageName)
-        }
-    }
+    suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) =
+        withContext(Dispatchers.IO) { appRules.setDefaultAction(packageName, action) }
 
-    suspend fun upsertAppRule(rule: AppRuleEntity) {
-        withContext(Dispatchers.IO) {
-            dao.upsertAppRule(rule.copy(updatedAt = System.currentTimeMillis()))
-            signatures.recordIfEnabled(rule.packageName)
-        }
-    }
+    suspend fun upsertAppRule(rule: AppRuleEntity) =
+        withContext(Dispatchers.IO) { appRules.upsert(rule) }
 
     suspend fun updateAppRuleFields(
         packageName: String,
@@ -175,60 +155,17 @@ class FirewallRepository(
         netfreeAction: AppRuleAction? = null,
         etrogAction: AppRuleAction? = null,
         domainFilterMode: DomainFilterMode? = null
-    ) {
-        withContext(Dispatchers.IO) {
-            val current = getOrCreateRule(packageName)
-            dao.upsertAppRule(
-                current.copy(
-                    defaultAction = defaultAction ?: current.defaultAction,
-                    wifiAction = wifiAction ?: current.wifiAction,
-                    cellularAction = cellularAction ?: current.cellularAction,
-                    netfreeAction = netfreeAction ?: current.netfreeAction,
-                    etrogAction = etrogAction ?: current.etrogAction,
-                    domainFilterMode = domainFilterMode ?: current.domainFilterMode,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            signatures.recordIfEnabled(packageName)
-        }
-    }
-
-    suspend fun applyActionToAllSystemApps(action: AppRuleAction) = withContext(Dispatchers.IO) {
-        val safe = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
-        settingsRepository.setDefaultSystemAppAction(safe)
-        val systemApps = inventory.apps.value.filter { it.isSystemApp }
-        for (app in systemApps) {
-            val current = getOrCreateRule(app.packageName)
-            dao.upsertAppRule(
-                current.copy(
-                    defaultAction = safe,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            signatures.recordIfEnabled(app.packageName)
-        }
-    }
-
-    suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) = withContext(Dispatchers.IO) {
-        val safe = if (defaultAction == AppRuleAction.INHERIT) AppRuleAction.BLOCK else defaultAction
-        settingsRepository.setDefaultSystemAppAction(safe)
-        val systemApps = inventory.apps.value.filter { it.isSystemApp }
-        for (app in systemApps) {
-            dao.deleteAppRule(app.packageName)
-            signatures.cleanupIfNoRulesLeft(app.packageName)
-        }
-    }
-
-    private fun getOrCreateRule(packageName: String): AppRuleEntity {
-        val existing = latestAppRulesMap[packageName]
-        if (existing != null) return existing
-        val isSystem = inventory.isSystem(packageName)
-        val settings = ruleEvaluator.getCurrentSettings()
-        return AppRuleEntity(
-            packageName = packageName,
-            defaultAction = if (isSystem) settings.defaultSystemAppAction else settings.defaultNewAppAction
+    ) = withContext(Dispatchers.IO) {
+        appRules.updateFields(
+            packageName, defaultAction, wifiAction, cellularAction, netfreeAction, etrogAction, domainFilterMode
         )
     }
+
+    suspend fun applyActionToAllSystemApps(action: AppRuleAction) =
+        withContext(Dispatchers.IO) { appRules.applyToAllSystemApps(action) }
+
+    suspend fun resetSystemAppsToDefault(defaultAction: AppRuleAction) =
+        withContext(Dispatchers.IO) { appRules.resetSystemApps(defaultAction) }
 
     suspend fun addDomainRule(
         rawPattern: String,
@@ -237,27 +174,7 @@ class FirewallRepository(
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null,
         includeSubpaths: Boolean = true
-    ): Boolean {
-        val (host, path) = RuleEvaluator.parseDomainAndPath(rawPattern) ?: return false
-        val targetPkg = packageName?.takeIf { it.isNotBlank() }
-        dao.insertDomainRule(
-            DomainRuleEntity(
-                pattern = host,
-                pathPattern = path,
-                includeSubpaths = includeSubpaths,
-                listType = listType,
-                scope = scope,
-                matchMode = matchMode,
-                packageName = targetPkg,
-                enabled = true
-            )
-        )
-        if (targetPkg != null) {
-            ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
-            signatures.recordIfEnabled(targetPkg)
-        }
-        return true
-    }
+    ): Boolean = domainRules.add(rawPattern, listType, scope, matchMode, packageName, includeSubpaths)
 
     suspend fun addDomainRulesBulk(
         rawLines: String,
@@ -266,81 +183,17 @@ class FirewallRepository(
         matchMode: DomainMatchMode = DomainMatchMode.FLEXIBLE,
         packageName: String? = null,
         includeSubpaths: Boolean = true
-    ): Int {
-        val targetPkg = packageName?.takeIf { it.isNotBlank() }
-        val rules = rawLines.lines()
-            .mapNotNull { RuleEvaluator.parseDomainAndPath(it) }
-            .distinctBy { it.first to it.second }
-            .map { (host, path) ->
-                DomainRuleEntity(
-                    pattern = host,
-                    pathPattern = path,
-                    includeSubpaths = includeSubpaths,
-                    listType = listType,
-                    scope = scope,
-                    matchMode = matchMode,
-                    packageName = targetPkg,
-                    enabled = true
-                )
-            }
-        if (rules.isNotEmpty()) {
-            dao.insertDomainRules(rules)
-            if (targetPkg != null) {
-                ensureAppReadyForPersonalDomainFilter(targetPkg, listType)
-                signatures.recordIfEnabled(targetPkg)
-            }
-        }
-        return rules.size
-    }
+    ): Int = domainRules.addBulk(rawLines, listType, scope, matchMode, packageName, includeSubpaths)
 
-    private suspend fun ensureAppReadyForPersonalDomainFilter(
-        packageName: String,
-        addedListType: DomainListType
-    ) = withContext(Dispatchers.IO) {
-        val current = getOrCreateRule(packageName)
-        val globalMode = ruleEvaluator.getCurrentSettings().globalDomainMode
-        val desiredMode = when {
-            current.domainFilterMode != DomainFilterMode.USE_GLOBAL -> current.domainFilterMode
-            addedListType == DomainListType.BLACKLIST && globalMode == DomainFilterMode.WHITELIST_ONLY ->
-                DomainFilterMode.BLACKLIST_ONLY
-            addedListType == DomainListType.WHITELIST && globalMode == DomainFilterMode.BLACKLIST_ONLY ->
-                DomainFilterMode.WHITELIST_ONLY
-            else -> current.domainFilterMode
-        }
-        val desiredDefaultAction = AppRuleAction.DOMAIN_FILTER
-        if (current !in latestAppRulesMap.values ||
-            desiredDefaultAction != current.defaultAction ||
-            desiredMode != current.domainFilterMode
-        ) {
-            dao.upsertAppRule(
-                current.copy(
-                    defaultAction = desiredDefaultAction,
-                    domainFilterMode = desiredMode,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-        }
-    }
+    suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) = dao.setDomainRuleEnabled(id, enabled)
 
-    suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean) {
-        dao.setDomainRuleEnabled(id, enabled)
-    }
-
-    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) {
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode) =
         dao.setDomainRuleMatchMode(id, matchMode)
-    }
 
-    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) {
+    suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean) =
         dao.setDomainRuleIncludeSubpaths(id, includeSubpaths)
-    }
 
-    suspend fun deleteDomainRule(id: Long) {
-        val affectedPkg = dao.getAllDomainRulesSync().firstOrNull { it.id == id }?.packageName
-        dao.deleteDomainRule(id)
-        if (!affectedPkg.isNullOrBlank()) {
-            signatures.cleanupIfNoRulesLeft(affectedPkg)
-        }
-    }
+    suspend fun deleteDomainRule(id: Long) = domainRules.delete(id)
 
     fun getAllAppRulesSync(): List<AppRuleEntity> = dao.getAllAppRulesSync()
 
@@ -369,10 +222,12 @@ class FirewallRepository(
 
     suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
         val currentSettings = settingsRepository.settingsFlow.first()
-        val appRules = dao.getAllAppRulesSync()
-        val domainRules = dao.getAllDomainRulesSync()
-        val signatures = dao.getAllAppSignaturesSync()
-        FirewallBackupCodec.encode(currentSettings, appRules, domainRules, signatures)
+        FirewallBackupCodec.encode(
+            currentSettings,
+            dao.getAllAppRulesSync(),
+            dao.getAllDomainRulesSync(),
+            dao.getAllAppSignaturesSync()
+        )
     }
 
     suspend fun importBackupJson(jsonString: String): ImportBackupResult = withContext(Dispatchers.IO) {
