@@ -36,8 +36,8 @@ internal class SocketProbeTransport(
                     val ssl = tlsFactory.createSocket(raw, url.host, port, true) as SSLSocket
                     ssl.soTimeout = TIMEOUT_MS
                     ssl.startHandshake()
-                    val issuer = issuerOf(ssl)
-                    val body = if (issuer.lowercase().contains("netfree")) null
+                    val issuer = chainNamesOf(ssl)
+                    val body = if (issuer.contains("netfree")) null
                     else httpGet(ssl, url.host, path)
                     NetFreeReply(url.host, issuer, body)
                 } else {
@@ -47,12 +47,12 @@ internal class SocketProbeTransport(
         }.getOrNull()
     }
 
-    override fun tlsIssuer(host: String, port: Int): String? = runCatching {
+    override fun tlsChain(host: String, port: Int): String? = runCatching {
         open(host, port)?.use { raw ->
             val ssl = tlsFactory.createSocket(raw, host, port, true) as SSLSocket
             ssl.soTimeout = TIMEOUT_MS
             ssl.startHandshake()
-            issuerOf(ssl).ifEmpty { null }
+            chainNamesOf(ssl).ifEmpty { null }
         }
     }.getOrNull()
 
@@ -60,8 +60,11 @@ internal class SocketProbeTransport(
         open(host, 80)?.use { raw -> httpGet(raw, host, "/").take(4096).lowercase() }
     }.getOrNull()
 
-    private fun issuerOf(ssl: SSLSocket): String =
-        (ssl.session.peerCertificates.firstOrNull() as? X509Certificate)?.issuerX500Principal?.name.orEmpty()
+    /** Subject and issuer of every presented certificate, lowercased. */
+    private fun chainNamesOf(ssl: SSLSocket): String =
+        ssl.session.peerCertificates.filterIsInstance<X509Certificate>()
+            .joinToString(" | ") { "${it.subjectX500Principal.name} ; ${it.issuerX500Principal.name}" }
+            .lowercase()
 
     private fun httpGet(socket: Socket, host: String, path: String): String {
         val out = socket.getOutputStream()
@@ -75,11 +78,11 @@ internal class SocketProbeTransport(
         val target = addresses.firstOrNull { it is Inet4Address } ?: addresses.firstOrNull() ?: return null
         val socket = Socket()
         try {
-            if (protector != null) {
-                if (!protector.invoke(socket)) throw IOException("protect() failed")
-            } else {
-                network.bindSocket(socket)
-            }
+            // Bind to the physical network being probed (the default one may be another) and keep the socket
+            // out of our own TUN. A failed bind alone is fine while protect() works, and vice versa.
+            val bound = runCatching { network.bindSocket(socket) }.isSuccess
+            val protectedOk = protector?.invoke(socket) ?: false
+            if (!bound && !protectedOk) throw IOException("probe socket could not leave the VPN")
             socket.soTimeout = TIMEOUT_MS
             socket.connect(InetSocketAddress(target, port), TIMEOUT_MS)
             return socket

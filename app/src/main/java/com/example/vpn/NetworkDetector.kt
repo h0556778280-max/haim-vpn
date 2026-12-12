@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 import java.net.Socket
@@ -230,7 +231,7 @@ class NetworkDetector(
         ) {
             lastProbedNetworkHandle = handle
             lastProbeStartedMs = now
-            runProbeAsync(net, linkProps, settings)
+            runProbeAsync(net)
         }
     }
 
@@ -239,25 +240,40 @@ class NetworkDetector(
     @Volatile private var lastProbeStartedMs: Long = 0L
     @Volatile private var caScanCache: Triple<String, Long, Pair<Boolean, Boolean>>? = null
 
-    private fun runProbeAsync(
-        network: Network,
-        linkProps: LinkProperties?,
-        settings: FirewallSettings
-    ) {
+    private val tracker = ProviderTracker()
+
+    /**
+     * Probes [network] now, then keeps re-checking while the engine filters: quickly after an inconclusive round,
+     * once more to confirm before dropping a filtered result, and every few minutes to notice later changes.
+     */
+    private fun runProbeAsync(network: Network) {
         probeJob?.cancel()
+        tracker.reset()
         probeJob = scope.launch {
             val transport = SocketProbeTransport(network, socketProtectorRef.get())
-            val result = ProviderProbe.detect(linkProps?.domains, settings, transport)
-            // Drop stale results: probe cancelled, or the active network changed while it ran.
-            if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
-            // Only apply if manual override wasn't enabled during probe
-            if (latestSettings.get().manualProviderOverride == null) {
-                _networkContext.value = _networkContext.value.copy(
-                    provider = result.first,
-                    probeSummary = result.second,
-                    lastProbeTimestampMs = System.currentTimeMillis(),
+            var attempt = 0
+            while (isActive) {
+                val settings = latestSettings.get()
+                val domains = runCatching { connectivityManager.getLinkProperties(network)?.domains }.getOrNull()
+                val outcome = ProviderProbe.detect(domains, settings, transport)
+                // Drop stale results: probe cancelled, network changed or a manual override took over meanwhile.
+                if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
+                if (latestSettings.get().manualProviderOverride != null) return@launch
+
+                val current = _networkContext.value
+                val decision = tracker.apply(current.provider, outcome)
+                _networkContext.value = current.copy(
+                    provider = decision.provider,
+                    probeSummary = decision.summary,
+                    lastProbeTimestampMs = if (outcome.conclusive) System.currentTimeMillis() else current.lastProbeTimestampMs,
                     isManualProviderOverride = false
                 )
+
+                // Re-checking costs battery and only matters while the engine is filtering traffic.
+                if (!FirewallVpnService.vpnStats.value.isRunning) return@launch
+                val wait = ProbeSchedule.nextDelayMs(attempt, outcome, tracker.pendingDowngrade)
+                attempt = if (outcome.conclusive) 0 else attempt + 1
+                delay(wait)
             }
         }
     }
