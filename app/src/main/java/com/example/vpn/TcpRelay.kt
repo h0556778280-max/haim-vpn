@@ -4,7 +4,6 @@ import com.example.data.model.AppRuleAction
 import com.example.data.model.NetworkContext
 import com.example.data.repository.FirewallRepository
 import com.example.domain.FlowVerdict
-import com.example.domain.RuleEvaluator
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
