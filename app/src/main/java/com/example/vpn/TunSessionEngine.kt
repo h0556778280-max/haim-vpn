@@ -91,6 +91,18 @@ class TunSessionEngine(
     private val connectionLogger = ConnectionLogger(settings = { repository.ruleEvaluator.getCurrentSettings() })
     private val uidCache = UidCache(clock = { android.os.SystemClock.elapsedRealtime() })
 
+    private val tcp = TcpRelay(
+        repository = repository,
+        networkDetector = networkDetector,
+        protect = { vpnService.protect(it) },
+        tun = tunWriter,
+        dnsCache = ipToDomainCache,
+        counters = counters,
+        httpsProxy = ::ensureHttpsProxyStarted,
+        resolveUid = { resolveUid(PacketParser.PROTO_TCP, it) },
+        recordLog = ::recordLog
+    )
+
     private val udp = UdpRelay(
         repository = repository,
         networkDetector = networkDetector,
@@ -107,38 +119,6 @@ class TunSessionEngine(
         data object ReevaluateAllSessions : EngineCommand
         data object ResumeReads : EngineCommand
         data object Stop : EngineCommand
-    }
-
-    private enum class TcpState {
-        CONNECTING,
-        MITM_CONNECTING,
-        ESTABLISHED,
-        CLIENT_FIN,
-        SERVER_FIN,
-        CLOSING
-    }
-
-    private class TcpSession(
-        val key: SessionKey,
-        val uid: Int,
-        val packageName: String?,
-        val appLabel: String,
-        val dstIpStr: String,
-        var domain: String?,
-        var deferredSniCheck: Boolean,
-        var channel: SocketChannel,
-        var selectionKey: SelectionKey?,
-        var state: TcpState,
-        val ep: TcpClientEndpoint,
-        val outboundQueue: ArrayDeque<ByteBuffer> = ArrayDeque(),
-        var lastActivityMs: Long = System.currentTimeMillis()
-    ) {
-        var bytesSentFromServer: Long = 0L
-        var sniBuffer: ByteArrayOutputStream? = null
-        var isMitmSession: Boolean = false
-
-        // Client -> upstream half-close is only applied once every queued byte reached the upstream.
-        var outputShutdown: Boolean = false
     }
 
     fun start() {
@@ -257,38 +237,11 @@ class TunSessionEngine(
         }
     }
 
-    private fun shouldPauseRead(session: TcpSession): Boolean =
-        tunWriter.isBacklogged() || session.ep.isClientWindowFull()
-
-    private fun pauseRead(session: TcpSession, sk: SelectionKey) {
-        tunWriter.markReadsPaused()
-        sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
-    }
-
-    /** Resumes upstream reads once the client window and the TUN write queue both have room. */
-    private fun resumeReadIfPossible(session: TcpSession) {
-        if (session.state != TcpState.ESTABLISHED && session.state != TcpState.CLIENT_FIN) return
-        val sk = session.selectionKey ?: return
-        if (!sk.isValid || (sk.interestOps() and SelectionKey.OP_READ) != 0) return
-        if (shouldPauseRead(session)) return
-        sk.interestOps(sk.interestOps() or SelectionKey.OP_READ)
-    }
-
-    /** Half-closes the upstream only after the client's FIN AND all queued data was flushed. */
-    private fun maybeShutdownUpstreamOutput(session: TcpSession) {
-        if (!session.ep.clientFinReceived || session.outputShutdown) return
-        if (session.outboundQueue.isNotEmpty() || session.deferredSniCheck) return
-        if (session.state == TcpState.CONNECTING || session.state == TcpState.MITM_CONNECTING) return
-        session.outputShutdown = true
-        runCatching { session.channel.shutdownOutput() }
-    }
-
     private fun enqueueTunWrite(packetBytes: ByteArray) = tunWriter.enqueue(packetBytes)
 
     private fun runTunWriterLoop() = tunWriter.run()
 
     private fun runSelectorLoop(selector: Selector) {
-        val tcpSessions = HashMap<SessionKey, TcpSession>()
         val readBuf = ByteBuffer.allocateDirect(16384)
         var lastReapMs = System.currentTimeMillis()
         var lastStatsPushMs = 0L
@@ -302,27 +255,25 @@ class TunSessionEngine(
                         is EngineCommand.HandlePacket -> {
                             pendingInboundPackets.decrementAndGet()
                             when (cmd.packet.protocol) {
-                                PacketParser.PROTO_TCP -> handleOutboundTcp(
-                                    cmd.packet, cmd.rawData, selector, tcpSessions
-                                )
+                                PacketParser.PROTO_TCP -> tcp.handleOutbound(cmd.packet, cmd.rawData, selector)
                                 PacketParser.PROTO_UDP -> udp.handleOutbound(cmd.packet, cmd.rawData, selector)
                             }
                         }
                         EngineCommand.ReevaluateAllSessions -> {
-                            reevaluateSessions(tcpSessions)
+                            reevaluateSessions()
                         }
                         EngineCommand.ResumeReads -> {
-                            for (session in tcpSessions.values) resumeReadIfPossible(session)
+                            tcp.resumeAllReads()
                         }
                         EngineCommand.Stop -> {
-                            closeAllSessions(tcpSessions)
+                            closeAllSessions()
                             return
                         }
                     }
                 }
 
                 // Wait until I/O or wakeup (5s max timeout for idle reaping when sessions exist)
-                val selectTimeout = if (tcpSessions.isEmpty() && udp.size == 0) 0L else 5000L
+                val selectTimeout = if (tcp.size == 0 && udp.size == 0) 0L else 5000L
                 val readyCount = selector.select(selectTimeout)
 
                 if (!running.get()) break
@@ -335,7 +286,7 @@ class TunSessionEngine(
                         if (!key.isValid) continue
                         val attachment = key.attachment()
                         when (attachment) {
-                            is TcpSession -> handleTcpKey(key, attachment, tcpSessions, readBuf)
+                            is TcpSession -> tcp.onKey(key, attachment, readBuf)
                             is UdpRelay.Session -> udp.handleKey(key, attachment, readBuf)
                         }
                     }
@@ -344,14 +295,14 @@ class TunSessionEngine(
                 val now = System.currentTimeMillis()
                 if (now - lastReapMs >= 10_000L) {
                     lastReapMs = now
-                    reapIdleSessions(now, tcpSessions)
+                    reapIdleSessions(now)
                 }
                 if (now - lastStatsPushMs >= 750L) {
                     lastStatsPushMs = now
                     _stats.value = VpnStats(
                         isRunning = true,
                         isAlwaysOnDetected = isAlwaysOn,
-                        activeTcpSessions = tcpSessions.size,
+                        activeTcpSessions = tcp.size,
                         activeUdpSessions = udp.size,
                         allowedPackets = counters.allowedPackets.get(),
                         blockedPackets = counters.blockedPackets.get(),
@@ -362,429 +313,25 @@ class TunSessionEngine(
         } catch (e: Exception) {
             _stats.value = _stats.value.copy(lastError = e.message)
         } finally {
-            closeAllSessions(tcpSessions)
+            closeAllSessions()
             runCatching { selector.close() }
         }
     }
 
-    private fun handleOutboundTcp(
-        pkt: PacketParser.ParsedPacket,
-        rawData: ByteArray,
-        selector: Selector,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ) {
-        val key = SessionKey(
-            pkt.ipVersion, PacketParser.PROTO_TCP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort
-        )
-        val session = tcpSessions[key]
-        val flags = pkt.tcpFlags
-
-        if ((flags and PacketParser.TCP_RST) != 0) {
-            session?.let { closeTcpSession(it, tcpSessions, sendRst = false) }
-            return
-        }
-        if (session == null) {
-            openTcpFlow(pkt, key, selector, tcpSessions)
-            return
-        }
-
-        session.lastActivityMs = System.currentTimeMillis()
-        // A duplicate SYN while connecting/established carries nothing new.
-        if ((flags and PacketParser.TCP_SYN) != 0) return
-
-        if ((flags and PacketParser.TCP_ACK) != 0) {
-            // Tracks the real receive window (including 0) and moves the ACK pointer forward only
-            // (modular compare), so stale/duplicate ACKs are ignored.
-            session.ep.onClientAck(pkt.tcpAck, pkt.tcpWindow)
-            // Re-enable OP_READ if the client window / TUN queue have room again
-            resumeReadIfPossible(session)
-        }
-
-        if (pkt.payloadLength > 0 && !acceptClientPayload(session, pkt, rawData, selector, tcpSessions)) return
-        if ((flags and PacketParser.TCP_FIN) != 0) acceptClientFin(session, pkt, tcpSessions)
-    }
-
-    /** First packet of a flow: decide on the SYN, then open the protected upstream socket. */
-    private fun openTcpFlow(
-        pkt: PacketParser.ParsedPacket,
-        key: SessionKey,
-        selector: Selector,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ) {
-        val flags = pkt.tcpFlags
-        if ((flags and PacketParser.TCP_SYN) == 0 || (flags and PacketParser.TCP_ACK) != 0) {
-            // Unknown non-SYN TCP packet: reset cleanly
-            sendTcpReset(pkt)
-            return
-        }
-        if (tcpSessions.size >= MAX_TCP_SESSIONS) {
-            // Resource guard: refuse new connections instead of exhausting file descriptors.
-            sendTcpReset(pkt)
-            return
-        }
-
-        val uid = resolveUid(PacketParser.PROTO_TCP, pkt)
-        val pkg = repository.resolvePackageForUid(uid)
-        val label = repository.resolveLabelForUid(uid, pkg)
-        val dstIpStr = pkt.dstAddress.hostAddress ?: ""
-        val cachedDomain = ipToDomainCache[dstIpStr]
+    private fun reevaluateSessions() {
         val netCtx = networkDetector.getCurrentContext()
-
-        val eval = repository.ruleEvaluator.evaluate(
-            packageName = pkg,
-            domain = cachedDomain,
-            destinationPort = pkt.dstPort,
-            isTcpSynPhase = true,
-            networkContext = netCtx
-        )
-
-        // 80/443 are always inspected. Other ports are inspected only when the (DNS-learned) host has a path rule,
-        // so server-first protocols and unrelated traffic are never delayed or decrypted.
-        val filtered = eval.effectiveAppAction == AppRuleAction.DOMAIN_FILTER
-        val inspectContent = filtered && (
-            pkt.dstPort == 443 || pkt.dstPort == 80 ||
-                repository.ruleEvaluator.hostHasPathRule(pkg, cachedDomain, netCtx)
-            )
-
-        // A BLOCK on an inspected flow is deferred to the content stage, where the real host is known.
-        if (eval.verdict == FlowVerdict.BLOCK && !inspectContent) {
-            counters.blockedPackets.incrementAndGet()
-            sendTcpReset(pkt)
-            recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, false, eval.reason, netCtx)
-            return
-        }
-        val deferDecision = eval.verdict == FlowVerdict.DEFER_FOR_SNI || inspectContent
-
-        val channel = openProtectedChannel(pkt) ?: run {
-            sendTcpReset(pkt)
-            return
-        }
-
-        val session = TcpSession(
-            key = key,
-            uid = uid,
-            packageName = pkg,
-            appLabel = label,
-            dstIpStr = dstIpStr,
-            domain = cachedDomain,
-            deferredSniCheck = deferDecision,
-            channel = channel,
-            selectionKey = null,
-            state = TcpState.CONNECTING,
-            ep = TcpClientEndpoint(
-                ipVersion = pkt.ipVersion,
-                clientIp = pkt.srcIp,
-                clientPort = pkt.srcPort,
-                serverIp = pkt.dstIp,
-                serverPort = pkt.dstPort,
-                clientIsn = pkt.tcpSeq,
-                serverIsn = System.nanoTime() and 0x7FFFFFFFL,
-                initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384)
-            )
-        )
-        session.selectionKey = channel.register(selector, SelectionKey.OP_CONNECT, session)
-        tcpSessions[key] = session
-
-        if (!deferDecision) {
-            counters.allowedPackets.incrementAndGet()
-            recordLog(uid, pkg, label, dstIpStr, pkt.dstPort, "TCP", cachedDomain, true, eval.reason, netCtx)
-        }
+        tcp.reevaluate(netCtx)
+        udp.reevaluate(netCtx)
     }
 
-    /** Non-blocking upstream socket, protected so it does not route back into our own TUN. Null on failure. */
-    private fun openProtectedChannel(pkt: PacketParser.ParsedPacket): SocketChannel? {
-        var opened: SocketChannel? = null
-        return try {
-            SocketChannel.open().also { opened = it }.apply {
-                configureBlocking(false)
-                socket().tcpNoDelay = true
-                if (!vpnService.protect(socket())) throw java.io.IOException("protect() failed")
-                connect(InetSocketAddress(pkt.dstAddress, pkt.dstPort))
-            }
-        } catch (_: Exception) {
-            runCatching { opened?.close() }
-            null
-        }
+    private fun reapIdleSessions(now: Long) {
+        tcp.reap(now)
+        udp.reap(now)
     }
 
-    /**
-     * Queues the client's payload for the upstream, runs the content-stage decision while one is pending and ACKs.
-     * Returns false when the rest of the packet (a FIN) must not be processed any more.
-     */
-    private fun acceptClientPayload(
-        session: TcpSession,
-        pkt: PacketParser.ParsedPacket,
-        rawData: ByteArray,
-        selector: Selector,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ): Boolean {
-        // Sequence check ignores retransmissions cleanly; re-ACK with the expected seq.
-        if (!session.ep.acceptPayload(pkt.tcpSeq, pkt.payloadLength)) {
-            sendTcpAck(session)
-            return true
-        }
-        counters.bytesForwarded.addAndGet(pkt.payloadLength.toLong())
-        session.outboundQueue.addLast(ByteBuffer.wrap(rawData, pkt.payloadOffset, pkt.payloadLength))
-
-        if (session.deferredSniCheck) {
-            val buffer = session.sniBuffer ?: ByteArrayOutputStream(2048).also { session.sniBuffer = it }
-            val room = (PayloadSniffer.MAX_INSPECT_BYTES - buffer.size()).coerceAtLeast(0)
-            if (room > 0) buffer.write(rawData, pkt.payloadOffset, minOf(pkt.payloadLength, room))
-
-            val sniffed = FlowSniffer.inspect(pkt.dstPort, buffer.toByteArray())
-            if (sniffed.needMoreBytes) {
-                // ACK the fragment so the client sends the rest of the ClientHello / HTTP head, while the
-                // queued bytes are held back from the upstream.
-                sendTcpAck(session)
-                return false
-            }
-            session.deferredSniCheck = false
-            session.sniBuffer = null
-            sniffed.host?.let { session.domain = it }
-            if (!decideDeferredFlow(session, pkt, sniffed, selector, tcpSessions)) return false
-        } else {
-            counters.allowedPackets.incrementAndGet()
-        }
-
-        val sk = session.selectionKey
-        if (sk != null && sk.isValid && !session.deferredSniCheck &&
-            session.state != TcpState.CONNECTING && session.state != TcpState.MITM_CONNECTING
-        ) {
-            sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
-        }
-        // Acknowledge received payload immediately to the TUN client
-        sendTcpAck(session)
-        return true
-    }
-
-    /** Content-stage verdict once the real host/path is known. Returns false when the session was closed or handed off. */
-    private fun decideDeferredFlow(
-        session: TcpSession,
-        pkt: PacketParser.ParsedPacket,
-        sniffed: FlowSniffer.Result,
-        selector: Selector,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ): Boolean {
-        val netCtx = networkDetector.getCurrentContext()
-        val eval = repository.ruleEvaluator.evaluate(
-            packageName = session.packageName,
-            domain = session.domain,
-            destinationPort = pkt.dstPort,
-            isTcpSynPhase = false,
-            networkContext = netCtx,
-            path = sniffed.path,
-            isTlsTraffic = sniffed.isTls
-        )
-        val target = FlowSniffer.logTarget(session.domain, sniffed.path)
-
-        when {
-            eval.verdict == FlowVerdict.BLOCK -> {
-                counters.blockedPackets.incrementAndGet()
-                recordLog(
-                    session.uid, session.packageName, session.appLabel,
-                    session.dstIpStr, pkt.dstPort, "TCP", target, false, eval.reason, netCtx
-                )
-                closeTcpSession(session, tcpSessions, sendRst = true)
-                return false
-            }
-            eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH && session.domain != null -> {
-                val sniHost = session.domain!!
-                if (!handOffToInspectionProxy(session, pkt, sniHost, netCtx, selector)) {
-                    counters.blockedPackets.incrementAndGet()
-                    recordLog(
-                        session.uid, session.packageName, session.appLabel,
-                        session.dstIpStr, pkt.dstPort, "HTTPS", sniHost,
-                        false, "שגיאה בהפעלת בדיקת נתיב מוצפנת ($sniHost)", netCtx
-                    )
-                    closeTcpSession(session, tcpSessions, sendRst = true)
-                    return false
-                }
-                sendTcpAck(session)
-                return false
-            }
-        }
-
-        counters.allowedPackets.incrementAndGet()
-        recordLog(
-            session.uid, session.packageName, session.appLabel,
-            session.dstIpStr, pkt.dstPort, "TCP", target, true, eval.reason, netCtx
-        )
-        return true
-    }
-
-    /**
-     * Swaps the upstream leg of an established client connection for a loopback connection to the selective
-     * HTTPS inspection proxy. Returns false (nothing changed) when the proxy could not be set up.
-     */
-    private fun handOffToInspectionProxy(
-        session: TcpSession,
-        pkt: PacketParser.ParsedPacket,
-        sniHost: String,
-        netCtx: com.example.data.model.NetworkContext,
-        selector: Selector
-    ): Boolean {
-        var localPort = -1
-        var proxyRef: HttpsPathInspectionProxy? = null
-        return runCatching {
-            val proxy = ensureHttpsProxyStarted()
-            proxyRef = proxy
-            val loopChannel = SocketChannel.open().apply {
-                configureBlocking(false)
-                socket().tcpNoDelay = true
-                bind(InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-            }
-            localPort = (loopChannel.localAddress as InetSocketAddress).port
-            proxy.registerPendingTarget(
-                clientLoopbackPort = localPort,
-                target = HttpsPathInspectionProxy.MitmTarget(
-                    uid = session.uid,
-                    packageName = session.packageName,
-                    appLabel = session.appLabel,
-                    dstAddress = pkt.dstAddress,
-                    dstIpStr = session.dstIpStr,
-                    dstPort = pkt.dstPort,
-                    sniHost = sniHost,
-                    netCtx = netCtx
-                )
-            )
-            loopChannel.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), proxy.proxyPort))
-
-            session.selectionKey?.cancel()
-            runCatching { session.channel.close() }
-            session.channel = loopChannel
-            session.isMitmSession = true
-            session.state = TcpState.MITM_CONNECTING
-            session.selectionKey = loopChannel.register(selector, SelectionKey.OP_CONNECT, session)
-            true
-        }.getOrElse {
-            if (localPort > 0) proxyRef?.removePendingTarget(localPort)
-            false
-        }
-    }
-
-    private fun acceptClientFin(
-        session: TcpSession,
-        pkt: PacketParser.ParsedPacket,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ) {
-        // The FIN occupies the sequence number right after this segment's payload (already accepted above).
-        when (session.ep.onClientFin(pkt.tcpSeq, pkt.payloadLength)) {
-            TcpClientEndpoint.FinResult.ACCEPTED -> {
-                sendTcpAck(session)
-                if (session.state == TcpState.SERVER_FIN) {
-                    // Both directions are done. If upload data is still queued, handleTcpKey closes
-                    // the session right after the queue is flushed.
-                    if (session.outboundQueue.isEmpty()) closeTcpSession(session, tcpSessions, sendRst = false)
-                } else {
-                    // Keep CONNECTING/MITM_CONNECTING states intact (finishConnect honours the flag).
-                    if (session.state == TcpState.ESTABLISHED) session.state = TcpState.CLIENT_FIN
-                    // Don't cut the upload short: shut down only after the queue is flushed.
-                    maybeShutdownUpstreamOutput(session)
-                }
-            }
-            TcpClientEndpoint.FinResult.DUPLICATE -> sendTcpAck(session)
-            TcpClientEndpoint.FinResult.IGNORED -> Unit
-        }
-    }
-
-    private fun handleTcpKey(
-        sk: SelectionKey,
-        session: TcpSession,
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        readBuf: ByteBuffer
-    ) {
-        session.lastActivityMs = System.currentTimeMillis()
-        try {
-            if (sk.isConnectable) onUpstreamConnectable(sk, session)
-            if (sk.isValid && sk.isWritable && !flushUpload(sk, session, tcpSessions)) return
-            if (sk.isValid && sk.isReadable) relayDownload(sk, session, tcpSessions, readBuf)
-        } catch (_: Exception) {
-            closeTcpSession(session, tcpSessions, sendRst = true)
-        }
-    }
-
-    private fun onUpstreamConnectable(sk: SelectionKey, session: TcpSession) {
-        if (!session.channel.finishConnect()) return
-        // A MITM session already completed the client handshake (SYN-ACK sent earlier);
-        // this connect is only the loopback leg to the inspection proxy.
-        val loopbackLeg = session.isMitmSession
-        session.state = if (session.ep.clientFinReceived) TcpState.CLIENT_FIN else TcpState.ESTABLISHED
-        if (!loopbackLeg) enqueueTunWrite(session.ep.synAck())
-
-        var ops = SelectionKey.OP_READ
-        if (!session.deferredSniCheck && session.outboundQueue.isNotEmpty()) ops = ops or SelectionKey.OP_WRITE
-        sk.interestOps(ops)
-        maybeShutdownUpstreamOutput(session)
-    }
-
-    /** Writes queued client bytes upstream. Returns false when the session was closed. */
-    private fun flushUpload(
-        sk: SelectionKey,
-        session: TcpSession,
-        tcpSessions: HashMap<SessionKey, TcpSession>
-    ): Boolean {
-        val queue = session.outboundQueue
-        while (queue.isNotEmpty()) {
-            val buf = queue.first()
-            val written = session.channel.write(buf)
-            if (written > 0) session.ep.onUpstreamWritten(written)
-            if (buf.hasRemaining()) break
-            queue.removeFirst()
-            if (written == 0) break
-        }
-        if (queue.isEmpty()) {
-            sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
-            // Upload fully flushed: now it is safe to half-close / finish the session.
-            maybeShutdownUpstreamOutput(session)
-            if (session.ep.clientFinReceived && session.state == TcpState.SERVER_FIN) {
-                closeTcpSession(session, tcpSessions, sendRst = false)
-                return false
-            }
-        }
-        // Re-open the client's send window once the backlog has drained.
-        if (session.ep.needsWindowUpdate()) sendTcpAck(session)
-        return true
-    }
-
-    private fun relayDownload(
-        sk: SelectionKey,
-        session: TcpSession,
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        readBuf: ByteBuffer
-    ) {
-        if (shouldPauseRead(session)) {
-            // Client window full or TUN queue backed up: stop reading upstream until an
-            // ACK / window update (or the writer thread draining) resumes us.
-            pauseRead(session, sk)
-            return
-        }
-        // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
-        // cutting selector wakeups and syscalls by an order of magnitude on downloads.
-        val want = minOf(readBuf.capacity().toLong(), session.ep.sendRoom()).toInt().coerceAtLeast(1)
-        readBuf.clear()
-        readBuf.limit(want)
-        val read = session.channel.read(readBuf)
-        when {
-            read == -1 -> {
-                enqueueTunWrite(session.ep.fin())
-                if (session.state == TcpState.CLIENT_FIN) {
-                    closeTcpSession(session, tcpSessions, sendRst = false)
-                } else {
-                    session.state = TcpState.SERVER_FIN
-                    sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
-                }
-            }
-            read > 0 -> {
-                readBuf.flip()
-                val payload = PacketParser.copyFromBuffer(readBuf)
-                counters.bytesForwarded.addAndGet(read.toLong())
-                counters.allowedPackets.incrementAndGet()
-                for (segment in session.ep.dataSegments(payload, 0, payload.size)) enqueueTunWrite(segment)
-                session.bytesSentFromServer += read.toLong()
-                // Flow control: stop reading when the client window is full or the TUN queue is large
-                if (shouldPauseRead(session)) pauseRead(session, sk)
-            }
-        }
+    private fun closeAllSessions() {
+        tcp.closeAll()
+        udp.closeAll()
     }
 
     // getConnectionOwnerUid is a binder call; results are cached briefly per 5-tuple.
@@ -800,59 +347,6 @@ class TunSessionEngine(
                 )
             }.getOrDefault(-1)
         }
-    }
-
-    private fun sendTcpAck(session: TcpSession) {
-        enqueueTunWrite(session.ep.ack())
-    }
-
-    private fun sendTcpReset(pkt: PacketParser.ParsedPacket) {
-        enqueueTunWrite(TcpClientEndpoint.resetFor(pkt))
-    }
-
-    private fun closeTcpSession(
-        session: TcpSession,
-        tcpSessions: HashMap<SessionKey, TcpSession>,
-        sendRst: Boolean
-    ) {
-        if (sendRst) enqueueTunWrite(session.ep.rst())
-        session.selectionKey?.cancel()
-        runCatching { session.channel.close() }
-        tcpSessions.remove(session.key)
-    }
-
-    private fun reevaluateSessions(tcpSessions: HashMap<SessionKey, TcpSession>) {
-        val netCtx = networkDetector.getCurrentContext()
-        val doomed = tcpSessions.values.filter { session ->
-            val eval = repository.ruleEvaluator.evaluate(
-                packageName = session.packageName,
-                domain = session.domain,
-                destinationPort = session.key.dstPort,
-                isTcpSynPhase = false,
-                networkContext = netCtx
-            )
-            eval.verdict == FlowVerdict.BLOCK ||
-                (!session.isMitmSession && eval.verdict == FlowVerdict.INSPECT_HTTPS_PATH)
-        }
-        doomed.forEach { closeTcpSession(it, tcpSessions, sendRst = true) }
-        udp.reevaluate(netCtx)
-    }
-
-    private fun reapIdleSessions(now: Long, tcpSessions: HashMap<SessionKey, TcpSession>) {
-        tcpSessions.values.filter { session ->
-            val timeout = when (session.state) {
-                TcpState.CONNECTING, TcpState.MITM_CONNECTING -> 20_000L
-                TcpState.CLIENT_FIN, TcpState.SERVER_FIN -> 25_000L
-                else -> 120_000L
-            }
-            now - session.lastActivityMs > timeout
-        }.forEach { closeTcpSession(it, tcpSessions, sendRst = false) }
-        udp.reap(now)
-    }
-
-    private fun closeAllSessions(tcpSessions: HashMap<SessionKey, TcpSession>) {
-        tcpSessions.values.toList().forEach { closeTcpSession(it, tcpSessions, sendRst = false) }
-        udp.closeAll()
     }
 
     private fun recordLog(
@@ -871,8 +365,6 @@ class TunSessionEngine(
     private suspend fun flushLogs() = connectionLogger.flush { repository.insertLogs(it) }
 
     private companion object {
-        // Each session holds a socket FD; cap them so a flood of connections cannot exhaust the process FD limit.
-        const val MAX_TCP_SESSIONS = 512
         const val MAX_PENDING_INBOUND = 4096
     }
 }
