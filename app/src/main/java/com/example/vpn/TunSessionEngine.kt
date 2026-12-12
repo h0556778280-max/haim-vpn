@@ -695,93 +695,95 @@ class TunSessionEngine(
     ) {
         session.lastActivityMs = System.currentTimeMillis()
         try {
-            if (sk.isConnectable) {
-                if (session.channel.finishConnect()) {
-                    // A MITM session already completed the client handshake (SYN-ACK sent earlier);
-                    // this connect is only the loopback leg to the inspection proxy.
-                    val wasMitmConnecting = session.isMitmSession
-                    session.state = if (session.ep.clientFinReceived) TcpState.CLIENT_FIN else TcpState.ESTABLISHED
-                    if (!wasMitmConnecting) {
-                        // Send SYN+ACK to client for newly connected direct upstream sessions
-                        enqueueTunWrite(session.ep.synAck())
-                    }
-
-                    var ops = SelectionKey.OP_READ
-                    if (!session.deferredSniCheck && session.outboundQueue.isNotEmpty()) {
-                        ops = ops or SelectionKey.OP_WRITE
-                    }
-                    sk.interestOps(ops)
-                    maybeShutdownUpstreamOutput(session)
-                }
-            }
-
-            if (sk.isValid && sk.isWritable) {
-                while (session.outboundQueue.isNotEmpty()) {
-                    val buf = session.outboundQueue.first()
-                    val written = session.channel.write(buf)
-                    if (written > 0) session.ep.onUpstreamWritten(written)
-                    if (buf.hasRemaining()) {
-                        break
-                    }
-                    session.outboundQueue.removeFirst()
-                    if (written == 0) break
-                }
-                if (session.outboundQueue.isEmpty()) {
-                    sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
-                    // Upload fully flushed: now it is safe to half-close / finish the session.
-                    maybeShutdownUpstreamOutput(session)
-                    if (session.ep.clientFinReceived && session.state == TcpState.SERVER_FIN) {
-                        closeTcpSession(session, tcpSessions, sendRst = false)
-                        return
-                    }
-                }
-                // Re-open the client's send window once the backlog has drained.
-                if (session.ep.needsWindowUpdate()) sendTcpAck(session)
-            }
-
-            if (sk.isValid && sk.isReadable) {
-                if (shouldPauseRead(session)) {
-                    // Client window full or TUN queue backed up: stop reading upstream until an
-                    // ACK / window update (or the writer thread draining) resumes us.
-                    pauseRead(session, sk)
-                    return
-                }
-                // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
-                // cutting selector wakeups and syscalls by an order of magnitude on downloads.
-                val room = session.ep.sendRoom()
-                val want = minOf(readBuf.capacity().toLong(), room).toInt().coerceAtLeast(1)
-                readBuf.clear()
-                readBuf.limit(want)
-                val read = session.channel.read(readBuf)
-                if (read == -1) {
-                    // Server closed connection
-                    enqueueTunWrite(session.ep.fin())
-
-                    if (session.state == TcpState.CLIENT_FIN) {
-                        closeTcpSession(session, tcpSessions, sendRst = false)
-                    } else {
-                        session.state = TcpState.SERVER_FIN
-                        sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
-                    }
-                } else if (read > 0) {
-                    readBuf.flip()
-                    val payload = PacketParser.copyFromBuffer(readBuf)
-                    counters.bytesForwarded.addAndGet(read.toLong())
-                    counters.allowedPackets.incrementAndGet()
-
-                    for (segment in session.ep.dataSegments(payload, 0, payload.size)) {
-                        enqueueTunWrite(segment)
-                    }
-                    session.bytesSentFromServer += read.toLong()
-
-                    // Flow control: stop reading when the client window is full or TUN queue is large
-                    if (shouldPauseRead(session)) {
-                        pauseRead(session, sk)
-                    }
-                }
-            }
+            if (sk.isConnectable) onUpstreamConnectable(sk, session)
+            if (sk.isValid && sk.isWritable && !flushUpload(sk, session, tcpSessions)) return
+            if (sk.isValid && sk.isReadable) relayDownload(sk, session, tcpSessions, readBuf)
         } catch (_: Exception) {
             closeTcpSession(session, tcpSessions, sendRst = true)
+        }
+    }
+
+    private fun onUpstreamConnectable(sk: SelectionKey, session: TcpSession) {
+        if (!session.channel.finishConnect()) return
+        // A MITM session already completed the client handshake (SYN-ACK sent earlier);
+        // this connect is only the loopback leg to the inspection proxy.
+        val loopbackLeg = session.isMitmSession
+        session.state = if (session.ep.clientFinReceived) TcpState.CLIENT_FIN else TcpState.ESTABLISHED
+        if (!loopbackLeg) enqueueTunWrite(session.ep.synAck())
+
+        var ops = SelectionKey.OP_READ
+        if (!session.deferredSniCheck && session.outboundQueue.isNotEmpty()) ops = ops or SelectionKey.OP_WRITE
+        sk.interestOps(ops)
+        maybeShutdownUpstreamOutput(session)
+    }
+
+    /** Writes queued client bytes upstream. Returns false when the session was closed. */
+    private fun flushUpload(
+        sk: SelectionKey,
+        session: TcpSession,
+        tcpSessions: HashMap<SessionKey, TcpSession>
+    ): Boolean {
+        val queue = session.outboundQueue
+        while (queue.isNotEmpty()) {
+            val buf = queue.first()
+            val written = session.channel.write(buf)
+            if (written > 0) session.ep.onUpstreamWritten(written)
+            if (buf.hasRemaining()) break
+            queue.removeFirst()
+            if (written == 0) break
+        }
+        if (queue.isEmpty()) {
+            sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
+            // Upload fully flushed: now it is safe to half-close / finish the session.
+            maybeShutdownUpstreamOutput(session)
+            if (session.ep.clientFinReceived && session.state == TcpState.SERVER_FIN) {
+                closeTcpSession(session, tcpSessions, sendRst = false)
+                return false
+            }
+        }
+        // Re-open the client's send window once the backlog has drained.
+        if (session.ep.needsWindowUpdate()) sendTcpAck(session)
+        return true
+    }
+
+    private fun relayDownload(
+        sk: SelectionKey,
+        session: TcpSession,
+        tcpSessions: HashMap<SessionKey, TcpSession>,
+        readBuf: ByteBuffer
+    ) {
+        if (shouldPauseRead(session)) {
+            // Client window full or TUN queue backed up: stop reading upstream until an
+            // ACK / window update (or the writer thread draining) resumes us.
+            pauseRead(session, sk)
+            return
+        }
+        // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
+        // cutting selector wakeups and syscalls by an order of magnitude on downloads.
+        val want = minOf(readBuf.capacity().toLong(), session.ep.sendRoom()).toInt().coerceAtLeast(1)
+        readBuf.clear()
+        readBuf.limit(want)
+        val read = session.channel.read(readBuf)
+        when {
+            read == -1 -> {
+                enqueueTunWrite(session.ep.fin())
+                if (session.state == TcpState.CLIENT_FIN) {
+                    closeTcpSession(session, tcpSessions, sendRst = false)
+                } else {
+                    session.state = TcpState.SERVER_FIN
+                    sk.interestOps(sk.interestOps() and SelectionKey.OP_READ.inv())
+                }
+            }
+            read > 0 -> {
+                readBuf.flip()
+                val payload = PacketParser.copyFromBuffer(readBuf)
+                counters.bytesForwarded.addAndGet(read.toLong())
+                counters.allowedPackets.incrementAndGet()
+                for (segment in session.ep.dataSegments(payload, 0, payload.size)) enqueueTunWrite(segment)
+                session.bytesSentFromServer += read.toLong()
+                // Flow control: stop reading when the client window is full or the TUN queue is large
+                if (shouldPauseRead(session)) pauseRead(session, sk)
+            }
         }
     }
 
