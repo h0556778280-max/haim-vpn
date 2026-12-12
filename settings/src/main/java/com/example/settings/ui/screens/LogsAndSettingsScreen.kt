@@ -3,49 +3,14 @@ package com.example.settings.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
-import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,15 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.ui.text.style.TextDirection
 import com.example.settings.model.ConditionScope
-import com.example.settings.model.ConnectionLogEntity
 import com.example.settings.model.DomainListType
 import com.example.settings.model.DomainMatchMode
 import com.example.settings.model.LogGroupingMode
@@ -70,18 +28,9 @@ import com.example.settings.ui.logs.LogGrouping
 import com.example.settings.ui.BackupFeedback
 import com.example.settings.ui.FirewallUiState
 import com.example.settings.ui.PendingBackupImport
-import com.example.settings.ui.components.DomainMatchModeToggle
-import com.example.settings.ui.components.StatusPill
-import com.example.settings.ui.components.SubpathMatchToggle
-import com.example.settings.ui.components.formatTimeOnly
-import com.example.settings.ui.components.hebrewDescription
-import com.example.settings.ui.components.hebrewLabel
-import com.example.settings.ui.components.inputContainsUrlPath
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-private enum class LogFilter { ALL, BLOCKED, ALLOWED }
 
 @Composable
 fun LogsAndSettingsScreen(
@@ -112,20 +61,17 @@ fun LogsAndSettingsScreen(
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) onExportBackup(uri)
-    }
-
+    ) { uri -> if (uri != null) onExportBackup(uri) }
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) onImportBackupUri(uri)
-    }
-
+    ) { uri -> if (uri != null) onImportBackupUri(uri) }
     val saveCaCertLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/x-x509-ca-cert")
-    ) { uri ->
-        if (uri != null) onExportCaCert(uri)
+    ) { uri -> if (uri != null) onExportCaCert(uri) }
+
+    val groupingMode = state.settings.logGroupingMode
+    val displayEntries = remember(state.logs, logFilter, groupingMode) {
+        LogGrouping.group(logFilter.apply(state.logs), groupingMode)
     }
 
     Column(
@@ -140,165 +86,9 @@ fun LogsAndSettingsScreen(
                 .fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { showSettings = false },
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (!showSettings) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                        contentColor = if (!showSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("subtab_logs")
-                ) {
-                    Text("יומן חיבורים", fontWeight = if (!showSettings) FontWeight.Bold else FontWeight.Normal)
-                }
-                FilledTonalButton(
-                    onClick = { showSettings = true },
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = if (showSettings) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                        contentColor = if (showSettings) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("subtab_settings")
-                ) {
-                    Text("הגדרות וזיהוי", fontWeight = if (showSettings) FontWeight.Bold else FontWeight.Normal)
-                }
-            }
+            LogsSubTabs(showSettings) { showSettings = it }
 
-            if (!showSettings) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = logFilter == LogFilter.ALL,
-                            onClick = { logFilter = LogFilter.ALL },
-                            label = { Text("הכל") }
-                        )
-                        FilterChip(
-                            selected = logFilter == LogFilter.BLOCKED,
-                            onClick = { logFilter = LogFilter.BLOCKED },
-                            label = { Text("חסום") }
-                        )
-                        FilterChip(
-                            selected = logFilter == LogFilter.ALLOWED,
-                            onClick = { logFilter = LogFilter.ALLOWED },
-                            label = { Text("מותר") }
-                        )
-                    }
-                    IconButton(
-                        onClick = onClearLogs,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("clear_logs_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteSweep,
-                            contentDescription = "נקה יומן",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                val groupingMode = state.settings.logGroupingMode
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        FilterChip(
-                            selected = groupingMode == LogGroupingMode.FLEXIBLE,
-                            onClick = { onSetLogGroupingMode(LogGroupingMode.FLEXIBLE) },
-                            label = { Text("קיבוץ גמיש") },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("log_grouping_flexible")
-                        )
-                        FilterChip(
-                            selected = groupingMode == LogGroupingMode.EXACT,
-                            onClick = { onSetLogGroupingMode(LogGroupingMode.EXACT) },
-                            label = { Text("קיבוץ מדויק") },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("log_grouping_exact")
-                        )
-                        FilterChip(
-                            selected = groupingMode == LogGroupingMode.NONE,
-                            onClick = { onSetLogGroupingMode(LogGroupingMode.NONE) },
-                            label = { Text("ללא קיבוץ") },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("log_grouping_none")
-                        )
-                    }
-                    Text(
-                        text = when (groupingMode) {
-                            LogGroupingMode.FLEXIBLE -> "קיבוץ גמיש: מאחד תתי־דומיינים תחת דומיין בסיס אחד (למשל A.H.S תחת H.S)"
-                            LogGroupingMode.EXACT -> "קיבוץ מדויק: מאחד בקשות זהות בלבד לפי כתובת מדויקת, פורט ופרוטוקול"
-                            LogGroupingMode.NONE -> "ללא קיבוץ: מציג כל חיבור בנפרד בלי איחוד כפילויות"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                val filteredLogs = remember(state.logs, logFilter) {
-                    when (logFilter) {
-                        LogFilter.ALL -> state.logs
-                        LogFilter.BLOCKED -> state.logs.filter { !it.allowed }
-                        LogFilter.ALLOWED -> state.logs.filter { it.allowed }
-                    }
-                }
-
-                val displayEntries = remember(filteredLogs, groupingMode) {
-                    LogGrouping.group(filteredLogs, groupingMode)
-                }
-
-                if (displayEntries.isEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.ReceiptLong,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(44.dp)
-                            )
-                            Text(
-                                text = "עדיין לא נרשמה תעבורה",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "כשה-VPN פעיל באפליקציית ה-VPN, בקשות רשת יופיעו כאן ותוכל לאשר או לחסום כתובות בלחיצה.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        items(displayEntries, key = { it.key }) { entry ->
-                            LogRowCard(entry = entry, onClick = { selectedEntry = entry })
-                        }
-                    }
-                }
-            } else {
+            if (showSettings) {
                 SettingsContent(
                     state = state,
                     backupFeedback = backupFeedback,
@@ -310,191 +100,35 @@ fun LogsAndSettingsScreen(
                         val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                         exportLauncher.launch("netwall-backup-$stamp.json")
                     },
-                    onRequestImport = {
-                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    },
+                    onRequestImport = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
                     onDismissBackupFeedback = onDismissBackupFeedback,
                     onInstallCaCert = onInstallCaCert,
                     onSaveCaCert = { saveCaCertLauncher.launch("netwall-ca.crt") },
                     onOpenVpnSettings = onOpenVpnSettings,
                     onOpenBatterySettings = onOpenBatterySettings
                 )
+            } else {
+                LogToolbar(logFilter, { logFilter = it }, onClearLogs)
+                LogGroupingSelector(groupingMode, onSetLogGroupingMode)
+                if (displayEntries.isEmpty()) {
+                    EmptyLogs()
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(displayEntries, key = { it.key }) { entry ->
+                            LogRowCard(entry = entry, onClick = { selectedEntry = entry })
+                        }
+                    }
+                }
             }
         }
     }
 
-    pendingImport?.let { pending ->
-        AlertDialog(
-            onDismissRequest = onDismissPendingImport,
-            title = { Text("שחזור הגדרות מגיבוי") },
-            text = {
-                Text(
-                    text = "בקובץ הגיבוי נמצאו ${pending.appRulesCount} חוקי אפליקציות ו־${pending.domainRulesCount} חוקי כתובות.\nשחזור הגיבוי יחליף את ההגדרות והחוקים הנוכחיים.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = onConfirmImportBackup,
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("confirm_import_backup_button")
-                ) {
-                    Text("שחזר והחלף")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = onDismissPendingImport,
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text("ביטול")
-                }
-            }
-        )
-    }
-
+    pendingImport?.let { ImportConfirmDialog(it, onConfirmImportBackup, onDismissPendingImport) }
     selectedEntry?.let { entry ->
-        val log = entry.representative
-        val host = log.domain ?: log.destinationIp
-        val baseOption = entry.groupedBaseDomain?.takeIf { !log.domain.isNullOrBlank() && it != log.domain.lowercase() }
-        var useBaseDomain by remember(entry.key) { mutableStateOf(baseOption != null) }
-        var selectedRuleMatchMode by remember(entry.key) { mutableStateOf(DomainMatchMode.FLEXIBLE) }
-        var selectedIncludeSubpaths by remember(entry.key) { mutableStateOf(true) }
-        val targetDomainForRule = if (useBaseDomain && baseOption != null) baseOption else log.domain
-        val hasPathTarget = remember(targetDomainForRule) {
-            targetDomainForRule != null && inputContainsUrlPath(targetDomainForRule)
-        }
-
-        AlertDialog(
-            onDismissRequest = { selectedEntry = null },
-            title = { Text(log.appLabel) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "יעד: $host:${log.destinationPort}",
-                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr)
-                    )
-                    if (entry.count > 1) {
-                        Text("מופעים מקובצים: ${entry.count} (${entry.displayTarget})", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Text("פרוטוקול: ${log.protocol} · ${log.transport.hebrewLabel()} · ${log.provider.hebrewLabel()}", style = MaterialTheme.typography.bodySmall)
-                    Text("סיבה: ${log.reason}", style = MaterialTheme.typography.bodySmall)
-                    if (!targetDomainForRule.isNullOrBlank()) {
-                        if (baseOption != null && !log.domain.isNullOrBlank()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                FilterChip(
-                                    selected = useBaseDomain,
-                                    onClick = { useBaseDomain = true },
-                                    label = { Text(baseOption, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                )
-                                FilterChip(
-                                    selected = !useBaseDomain,
-                                    onClick = { useBaseDomain = false },
-                                    label = { Text(log.domain, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                )
-                            }
-                        }
-                        DomainMatchModeToggle(
-                            selected = selectedRuleMatchMode,
-                            onSelect = { selectedRuleMatchMode = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            testTagPrefix = "log_dialog_match_mode"
-                        )
-                        Text(
-                            text = selectedRuleMatchMode.hebrewDescription(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (hasPathTarget) {
-                            SubpathMatchToggle(
-                                includeSubpaths = selectedIncludeSubpaths,
-                                onSelect = { selectedIncludeSubpaths = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                testTagPrefix = "log_dialog_subpath_mode"
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    onAddDomainRule(
-                                        targetDomainForRule,
-                                        DomainListType.BLACKLIST,
-                                        ConditionScope.ALWAYS,
-                                        selectedRuleMatchMode,
-                                        log.packageName,
-                                        selectedIncludeSubpaths
-                                    )
-                                    selectedEntry = null
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("חסום לאפליקציה", maxLines = 1)
-                            }
-                            Button(
-                                onClick = {
-                                    onAddDomainRule(
-                                        targetDomainForRule,
-                                        DomainListType.WHITELIST,
-                                        ConditionScope.ALWAYS,
-                                        selectedRuleMatchMode,
-                                        log.packageName,
-                                        selectedIncludeSubpaths
-                                    )
-                                    selectedEntry = null
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("התר לאפליקציה", maxLines = 1)
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    onAddDomainRule(
-                                        targetDomainForRule,
-                                        DomainListType.BLACKLIST,
-                                        ConditionScope.ALWAYS,
-                                        selectedRuleMatchMode,
-                                        null,
-                                        selectedIncludeSubpaths
-                                    )
-                                    selectedEntry = null
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("חסום גלובלית", maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onAddDomainRule(
-                                        targetDomainForRule,
-                                        DomainListType.WHITELIST,
-                                        ConditionScope.ALWAYS,
-                                        selectedRuleMatchMode,
-                                        null,
-                                        selectedIncludeSubpaths
-                                    )
-                                    selectedEntry = null
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("התר גלובלית", maxLines = 1)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { selectedEntry = null }) { Text("סגור") }
-            }
-        )
+        LogEntryDialog(entry, onAddDomainRule) { selectedEntry = null }
     }
 }
