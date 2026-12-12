@@ -48,18 +48,37 @@ class AppInventory(private val context: Context) {
         }
         val seen = HashSet<String>(packages.size)
         for (info in packages) {
-            val app = info.applicationInfo ?: continue
-            if (info.packageName == own || app.uid == 1000) continue
             if (!seen.add(info.packageName)) continue
-            val system = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
-                (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
-            val label = runCatching { app.loadLabel(pm).toString() }.getOrDefault(info.packageName)
-            result.add(InstalledAppInfo(info.packageName, app.uid, label, system))
-            uidLabels[app.uid] = label
-            uidPackages[app.uid] = listOf(info.packageName)
+            result.add(toInstalledApp(info) ?: continue)
         }
         result.sortWith(order)
         _apps.value = result
+    }
+
+    /** Null for this app itself and the Android system UID (those never get rules from the user). */
+    private fun toInstalledApp(info: android.content.pm.PackageInfo): InstalledAppInfo? {
+        val app = info.applicationInfo ?: return null
+        if (info.packageName == context.packageName || app.uid == 1000) return null
+        val system = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+            (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+        val label = runCatching { app.loadLabel(pm).toString() }.getOrDefault(info.packageName)
+        uidLabels[app.uid] = label
+        uidPackages[app.uid] = listOf(info.packageName)
+        return InstalledAppInfo(info.packageName, app.uid, label, system)
+    }
+
+    /** Install / update event: refreshes exactly one entry instead of re-listing every package. */
+    fun upsertPackage(packageName: String) {
+        forget(packageName)
+        val info = runCatching { pm.getPackageInfo(packageName, PackageManager.GET_META_DATA) }.getOrNull() ?: return
+        val entry = toInstalledApp(info) ?: return
+        _apps.value = (_apps.value.filter { it.packageName != packageName } + entry).sortedWith(order)
+    }
+
+    /** Uninstall event: drops exactly one entry. */
+    fun removePackage(packageName: String) {
+        forget(packageName)
+        _apps.value = _apps.value.filter { it.packageName != packageName }
     }
 
     fun icon(packageName: String): Drawable? {

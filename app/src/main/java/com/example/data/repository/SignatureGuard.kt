@@ -43,8 +43,12 @@ class SignatureGuard(
     private val onRulesReset: (String) -> Unit
 ) {
     private val packageManager: PackageManager = context.packageManager
+    private val stamps = VerifiedStamps(context)
     private val signatureMutex = Mutex()
     private val recordedSignaturesMap = ConcurrentHashMap<String, AppSignatureEntity>()
+
+    private fun lastUpdateOf(packageName: String): Long? =
+        runCatching { packageManager.getPackageInfo(packageName, 0).lastUpdateTime }.getOrNull()
 
     /** Keeps the in-memory copy in sync with the table (updates in place, never empty mid-refresh). */
     fun replaceRecorded(list: List<AppSignatureEntity>) {
@@ -61,6 +65,8 @@ class SignatureGuard(
         if (!ruleEvaluator.getCurrentSettings().advancedSignatureProtection) return
         for (candidate in pkgs) {
             val recorded = recordedSignaturesMap[candidate] ?: continue
+            // Not updated since it was last verified: its signature cannot have changed.
+            if (!SignatureCheckGate.needsCheck(stamps.get(candidate), lastUpdateOf(candidate))) continue
             val current = AppSignatureVerifier.readPackageSignatureInfo(packageManager, candidate) ?: continue
             if (AppSignatureVerifier.matchesRecordedSignature(recorded.signatureSha256, current)) continue
             ruleEvaluator.quarantinePackage(candidate)
@@ -94,11 +100,13 @@ class SignatureGuard(
                 if (sig.packageName !in configuredPackages) {
                     dao.deleteAppSignature(sig.packageName)
                     recordedSignaturesMap.remove(sig.packageName)
+                    stamps.remove(sig.packageName)
                 }
             }
 
             for (pkg in configuredPackages) {
-                reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings)
+                // Sweeps skip packages that were not updated since their last check; real changes arrive as events.
+                reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings, useStamp = true)
             }
         }
     }
@@ -121,7 +129,8 @@ class SignatureGuard(
         recordMissing: Boolean,
         allAppRules: List<AppRuleEntity>,
         allDomainRules: List<DomainRuleEntity>,
-        settings: FirewallSettings
+        settings: FirewallSettings,
+        useStamp: Boolean = false
     ): SignatureCheckOutcome {
         if (packageName == context.packageName || packageName.startsWith("uid:")) {
             return SignatureCheckOutcome.SKIPPED
@@ -131,7 +140,15 @@ class SignatureGuard(
         if (!hasRules) {
             dao.deleteAppSignature(packageName)
             recordedSignaturesMap.remove(packageName)
+            stamps.remove(packageName)
             return SignatureCheckOutcome.SKIPPED
+        }
+
+        val lastUpdate = lastUpdateOf(packageName)
+        if (useStamp && recordedSignaturesMap.containsKey(packageName) &&
+            !SignatureCheckGate.needsCheck(stamps.get(packageName), lastUpdate)
+        ) {
+            return SignatureCheckOutcome.MATCHED
         }
 
         val currentSig = AppSignatureVerifier.readPackageSignatureInfo(packageManager, packageName)
@@ -143,6 +160,7 @@ class SignatureGuard(
                 val entity = AppSignatureEntity(packageName, currentSig.primarySha256)
                 dao.upsertAppSignature(entity)
                 recordedSignaturesMap[packageName] = entity
+                lastUpdate?.let { stamps.put(packageName, it) }
                 return SignatureCheckOutcome.RECORDED
             }
             return SignatureCheckOutcome.SKIPPED
@@ -154,6 +172,7 @@ class SignatureGuard(
                 dao.upsertAppSignature(updated)
                 recordedSignaturesMap[packageName] = updated
             }
+            lastUpdate?.let { stamps.put(packageName, it) }
             return SignatureCheckOutcome.MATCHED
         }
 
@@ -161,6 +180,7 @@ class SignatureGuard(
         dao.resetPackageRulesToDefault(packageName)
         onRulesReset(packageName)
         recordedSignaturesMap.remove(packageName)
+        stamps.remove(packageName)
         inventory.forget(packageName)
 
         // Immediately update RuleEvaluator snapshot without waiting for Flow debounce
@@ -208,6 +228,7 @@ class SignatureGuard(
             val entity = AppSignatureEntity(packageName, info.primarySha256)
             dao.upsertAppSignature(entity)
             recordedSignaturesMap[packageName] = entity
+            lastUpdateOf(packageName)?.let { stamps.put(packageName, it) }
         }
     }
 
@@ -218,6 +239,10 @@ class SignatureGuard(
         if (!hasAppRule && !hasDomainRule) {
             dao.deleteAppSignature(packageName)
             recordedSignaturesMap.remove(packageName)
+            stamps.remove(packageName)
         }
     }
+
+    /** Package removed from the device: its stamp is meaningless; rules and recorded signature are kept on purpose. */
+    fun forgetStamp(packageName: String) = stamps.remove(packageName)
 }

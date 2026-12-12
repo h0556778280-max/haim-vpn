@@ -52,7 +52,7 @@ internal object ProviderCommands {
             container.networkDetector.triggerManualProbe()
         },
         FirewallIpcContract.METHOD_REFRESH_APPS to command(apps) {
-            container.repository.refreshInstalledApps()
+            container.repository.refreshInstalledApps(reconcileSignatures = false)
         },
 
         // ---- Global settings

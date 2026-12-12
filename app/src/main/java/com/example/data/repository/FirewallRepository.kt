@@ -19,9 +19,7 @@ import com.example.data.preferences.SettingsRepository
 import com.example.domain.RuleEvaluator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -88,26 +86,12 @@ class FirewallRepository(
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /**
-     * @param reconcileSignatures set to false for package-event driven refreshes: the affected
-     * package was already reconciled individually, so a full signature sweep is wasted work.
+     * Full re-list of the installed apps (startup and explicit refresh). Install / uninstall events never come
+     * through here: they update a single entry. [reconcileSignatures] adds the (stamp-gated) signature sweep.
      */
     suspend fun refreshInstalledApps(reconcileSignatures: Boolean = true): Unit = withContext(Dispatchers.IO) {
         inventory.reload()
         if (reconcileSignatures) signatures.reconcileAll(recordMissing = true)
-    }
-
-    private var scheduledRefreshJob: Job? = null
-    private val scheduledRefreshLock = Any()
-
-    /** Coalesces bursts of package events (e.g. Play auto-updates) into a single inventory refresh. */
-    private fun scheduleInstalledAppsRefresh() {
-        synchronized(scheduledRefreshLock) {
-            scheduledRefreshJob?.cancel()
-            scheduledRefreshJob = repoScope.launch {
-                delay(1_500L)
-                runCatching { refreshInstalledApps(reconcileSignatures = false) }
-            }
-        }
     }
 
     fun getAppIcon(packageName: String): Drawable? = inventory.icon(packageName)
@@ -127,18 +111,15 @@ class FirewallRepository(
     suspend fun onPackageUninstalled(packageName: String) = withContext(Dispatchers.IO) {
         // Keep AppRuleEntity, per-app DomainRuleEntity, and AppSignatureEntity untouched!
         // When reinstalled later, same signature keeps rules and different signature resets them.
-        clearRuntimeCachesForPackage(packageName)
-        scheduleInstalledAppsRefresh()
+        signatures.forgetStamp(packageName)
+        inventory.removePackage(packageName)
     }
 
     suspend fun onPackageInstalledOrReplaced(packageName: String) = withContext(Dispatchers.IO) {
-        clearRuntimeCachesForPackage(packageName)
+        inventory.upsertPackage(packageName)
         signatures.reconcilePackage(packageName, recordMissing = true)
-        scheduleInstalledAppsRefresh()
     }
 
-
-    private fun clearRuntimeCachesForPackage(packageName: String) = inventory.forget(packageName)
 
     suspend fun setAppDefaultAction(packageName: String, action: AppRuleAction) =
         withContext(Dispatchers.IO) { appRules.setDefaultAction(packageName, action) }
