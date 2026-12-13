@@ -9,7 +9,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
-import android.telephony.TelephonyNetworkSpecifier
+import android.net.TelephonyNetworkSpecifier
 import com.example.data.model.ConnectionIdentity
 import com.example.data.model.NetworkTransport
 
