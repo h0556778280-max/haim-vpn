@@ -116,4 +116,20 @@ class SupportClassesTest {
         for (p in 1..20) cache.getOrResolve(key(p)) { 1 }
         assertTrue(cache.size <= 4)
     }
+
+    @Test
+    fun `uid cache put makes a worker result visible and expires`() {
+        var now = 0L
+        val cache = UidCache(ttlMs = 1_000L, clock = { now })
+        assertEquals(null, cache.peek(key(7)))
+        cache.put(key(7), 10200)
+        assertEquals(10200, cache.peek(key(7)))
+        // The replay must not resolve again, even for a failed lookup.
+        cache.put(key(8), -1)
+        var calls = 0
+        assertEquals(-1, cache.getOrResolve(key(8)) { calls++; 5 })
+        assertEquals(0, calls)
+        now = 2_000L
+        assertEquals(null, cache.peek(key(7)))
+    }
 }

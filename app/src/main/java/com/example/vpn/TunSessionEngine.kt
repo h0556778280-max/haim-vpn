@@ -84,6 +84,15 @@ class TunSessionEngine(
     private val connectionLogger = ConnectionLogger(settings = { repository.ruleEvaluator.getCurrentSettings() })
     private val uidCache = UidCache(clock = { android.os.SystemClock.elapsedRealtime() })
 
+    // Owner lookups (a system IPC) and first-time app label lookups can take tens of milliseconds each. They run on
+    // this small pool so one slow lookup never stalls every other connection on the selector thread.
+    private val resolverPool = java.util.concurrent.Executors.newFixedThreadPool(RESOLVER_THREADS) { r ->
+        Thread(r, "NetWall-FlowResolver").apply { isDaemon = true }
+    }
+
+    /** Packets of flows whose owner is being looked up, in arrival order (selector thread only). */
+    private val heldFlows = HashMap<SessionKey, ArrayList<EngineCommand.HandlePacket>>()
+
     private val tcp = TcpRelay(
         repository = repository,
         networkDetector = networkDetector,
@@ -109,6 +118,8 @@ class TunSessionEngine(
 
     private sealed interface EngineCommand {
         data class HandlePacket(val packet: PacketParser.ParsedPacket, val rawData: ByteArray, val rawLen: Int) : EngineCommand
+        /** A worker finished looking up the owner of a new flow; its held packets can now be handled without blocking. */
+        data class FlowResolved(val key: SessionKey, val uid: Int) : EngineCommand
         data object ReevaluateAllSessions : EngineCommand
         data object ResumeReads : EngineCommand
         data object Stop : EngineCommand
@@ -194,6 +205,7 @@ class TunSessionEngine(
         if (!running.compareAndSet(true, false)) return
         commandQueue.offer(EngineCommand.Stop)
         selectorRef.get()?.wakeup()
+        resolverPool.shutdownNow()
         runCatching { httpsPathProxy?.stop() }
         httpsPathProxy = null
         runCatching { tunFd.close() }
@@ -247,10 +259,11 @@ class TunSessionEngine(
                     when (cmd) {
                         is EngineCommand.HandlePacket -> {
                             pendingInboundPackets.decrementAndGet()
-                            when (cmd.packet.protocol) {
-                                PacketParser.PROTO_TCP -> tcp.handleOutbound(cmd.packet, cmd.rawData, selector)
-                                PacketParser.PROTO_UDP -> udp.handleOutbound(cmd.packet, cmd.rawData, selector)
-                            }
+                            if (!holdForOwnerLookup(cmd)) dispatch(cmd, selector)
+                        }
+                        is EngineCommand.FlowResolved -> {
+                            uidCache.put(cmd.key, cmd.uid)
+                            heldFlows.remove(cmd.key)?.forEach { dispatch(it, selector) }
                         }
                         EngineCommand.ReevaluateAllSessions -> {
                             reevaluateSessions()
@@ -311,6 +324,51 @@ class TunSessionEngine(
         }
     }
 
+    private fun dispatch(cmd: EngineCommand.HandlePacket, selector: Selector) {
+        when (cmd.packet.protocol) {
+            PacketParser.PROTO_TCP -> tcp.handleOutbound(cmd.packet, cmd.rawData, selector)
+            PacketParser.PROTO_UDP -> udp.handleOutbound(cmd.packet, cmd.rawData, selector)
+        }
+    }
+
+    /**
+     * New flows (a TCP SYN, the first datagram of a UDP flow) need their owner app. When that is not cached, the
+     * packet is held and the lookup runs on the worker pool; later packets of the same flow queue behind it, so order
+     * is kept. Returns true when the packet was held.
+     */
+    private fun holdForOwnerLookup(cmd: EngineCommand.HandlePacket): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val pkt = cmd.packet
+        val isNewTcp = pkt.protocol == PacketParser.PROTO_TCP &&
+            (pkt.tcpFlags and PacketParser.TCP_SYN) != 0 && (pkt.tcpFlags and PacketParser.TCP_ACK) == 0
+        if (!isNewTcp && pkt.protocol != PacketParser.PROTO_UDP) return false
+        val key = SessionKey(pkt.ipVersion, pkt.protocol, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)
+
+        heldFlows[key]?.let { it.add(cmd); return true }
+        val known = if (pkt.protocol == PacketParser.PROTO_TCP) tcp.hasSession(key) else udp.hasSession(key)
+        if (known || uidCache.peek(key) != null) return false
+
+        heldFlows[key] = arrayListOf(cmd)
+        try {
+            resolverPool.execute {
+                val uid = queryOwnerUid(pkt.protocol, pkt)
+                // Warm the package/label caches too, so the selector thread finds them ready.
+                runCatching {
+                    val pkg = repository.resolvePackageForUid(uid)
+                    repository.resolveLabelForUid(uid, pkg)
+                }
+                if (running.get()) {
+                    commandQueue.offer(EngineCommand.FlowResolved(key, uid))
+                    selectorRef.get()?.wakeup()
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            heldFlows.remove(key)
+            return false
+        }
+        return true
+    }
+
     private fun reevaluateSessions() {
         val netCtx = networkDetector.getCurrentContext()
         tcp.reevaluate(netCtx)
@@ -331,16 +389,16 @@ class TunSessionEngine(
     private fun resolveUid(protocol: Int, pkt: PacketParser.ParsedPacket): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         val key = SessionKey(pkt.ipVersion, protocol, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)
-        return uidCache.getOrResolve(key) {
-            runCatching {
-                connectivityManager.getConnectionOwnerUid(
-                    protocol,
-                    InetSocketAddress(pkt.srcAddress, pkt.srcPort),
-                    InetSocketAddress(pkt.dstAddress, pkt.dstPort)
-                )
-            }.getOrDefault(-1)
-        }
+        return uidCache.getOrResolve(key) { queryOwnerUid(protocol, pkt) }
     }
+
+    private fun queryOwnerUid(protocol: Int, pkt: PacketParser.ParsedPacket): Int = runCatching {
+        connectivityManager.getConnectionOwnerUid(
+            protocol,
+            InetSocketAddress(pkt.srcAddress, pkt.srcPort),
+            InetSocketAddress(pkt.dstAddress, pkt.dstPort)
+        )
+    }.getOrDefault(-1)
 
     private fun recordLog(
         uid: Int,
@@ -359,5 +417,6 @@ class TunSessionEngine(
 
     private companion object {
         const val MAX_PENDING_INBOUND = 4096
+        const val RESOLVER_THREADS = 3
     }
 }

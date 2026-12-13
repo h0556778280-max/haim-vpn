@@ -48,6 +48,8 @@ internal class UdpRelay(
 
     val size: Int get() = sessions.size
 
+    fun hasSession(key: SessionKey): Boolean = sessions.containsKey(key)
+
     fun handleOutbound(pkt: PacketParser.ParsedPacket, raw: ByteArray, selector: Selector) {
         val isDns = pkt.dstPort == DNS_PORT
         val key = SessionKey(pkt.ipVersion, PacketParser.PROTO_UDP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)

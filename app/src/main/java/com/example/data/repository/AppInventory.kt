@@ -8,6 +8,7 @@ import com.example.data.model.InstalledAppInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -128,12 +129,14 @@ class AppInventory(private val context: Context) {
 
     private fun remember(packageName: String, uid: Int) {
         if (packageName == context.packageName) return
-        val current = _apps.value
-        if (current.any { it.packageName == packageName }) return
+        if (_apps.value.any { it.packageName == packageName }) return
         val label = if (packageName.startsWith("uid:")) unknownComponentLabel(packageName) else labelOf(packageName)
         uidLabels[uid] = label
-        _apps.value = (current + InstalledAppInfo(packageName, uid, label, packageName.startsWith("uid:") || uid < 10000))
-            .sortedWith(order)
+        val added = InstalledAppInfo(packageName, uid, label, packageName.startsWith("uid:") || uid < 10000)
+        // Atomic: resolver workers and the selector thread can both learn a new uid at the same time.
+        _apps.update { current ->
+            if (current.any { it.packageName == packageName }) current else (current + added).sortedWith(order)
+        }
     }
 
     private fun labelOf(pkg: String): String =

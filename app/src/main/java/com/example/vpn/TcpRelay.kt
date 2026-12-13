@@ -68,6 +68,8 @@ internal class TcpRelay(
 
     val size: Int get() = sessions.size
 
+    fun hasSession(key: SessionKey): Boolean = sessions.containsKey(key)
+
     /** Called after the TUN writer drained: sessions paused for backpressure may read again. */
     fun resumeAllReads() {
         for (session in sessions.values) resumeReadIfPossible(session)
