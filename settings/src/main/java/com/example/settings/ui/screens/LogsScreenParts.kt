@@ -172,8 +172,7 @@ internal fun LogToolbar(filter: LogFilter, onFilter: (LogFilter) -> Unit, onClea
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        itemVerticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         FilterChip(filter == LogFilter.ALL, { onFilter(LogFilter.ALL) }, { Text("הכל") })
         FilterChip(filter == LogFilter.BLOCKED, { onFilter(LogFilter.BLOCKED) }, { Text("חסום") })

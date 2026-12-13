@@ -1,6 +1,7 @@
 package com.example.settings
 
 import android.os.Bundle
+import com.example.settings.ui.components.CompactNavBar
 import com.example.settings.ui.components.isCompactWidth
 import android.provider.Settings
 import androidx.activity.ComponentActivity
