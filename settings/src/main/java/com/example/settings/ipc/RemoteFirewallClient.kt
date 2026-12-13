@@ -86,11 +86,15 @@ class RemoteFirewallClient(private val context: Context) {
     private val _saveErrorEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val saveErrorEvents: SharedFlow<String> = _saveErrorEvents.asSharedFlow()
 
-    private val changeNotifications = Channel<Uri?>(Channel.CONFLATED)
+    // Notifications arrive in bursts (signatures, then status, ...). Every distinct one must be remembered: a
+    // conflated "latest only" channel used to drop all but the last, so a table could miss its refetch.
+    private val pendingChanges = ChangeBatcher<Uri>()
+    private val changeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            changeNotifications.trySend(uri)
+            pendingChanges.add(uri)
+            changeSignal.trySend(Unit)
         }
     }
 
@@ -100,16 +104,23 @@ class RemoteFirewallClient(private val context: Context) {
         }
         scope.launch {
             refreshAll()
-            for (uri in changeNotifications) {
-                delay(80L)
-                when (uri) {
-                    FirewallIpcContract.URI_STATUS -> fetch(Table.STATUS)
-                    FirewallIpcContract.URI_APPS -> fetch(Table.APPS)
-                    FirewallIpcContract.URI_APP_RULES -> fetch(Table.APP_RULES)
-                    FirewallIpcContract.URI_DOMAIN_RULES -> fetch(Table.DOMAIN_RULES)
-                    FirewallIpcContract.URI_LOGS -> fetch(Table.LOGS)
-                    FirewallIpcContract.URI_SIGNATURES -> fetch(Table.SIGNATURES)
-                    else -> refreshAll()
+            for (signal in changeSignal) {
+                delay(80L) // let the rest of a burst arrive, then handle everything once
+                val batch = pendingChanges.drain()
+                if (batch.refreshAll) {
+                    refreshAll()
+                    continue
+                }
+                for (uri in batch.items) {
+                    when (uri) {
+                        FirewallIpcContract.URI_STATUS -> fetch(Table.STATUS)
+                        FirewallIpcContract.URI_APPS -> fetch(Table.APPS)
+                        FirewallIpcContract.URI_APP_RULES -> fetch(Table.APP_RULES)
+                        FirewallIpcContract.URI_DOMAIN_RULES -> fetch(Table.DOMAIN_RULES)
+                        FirewallIpcContract.URI_LOGS -> fetch(Table.LOGS)
+                        FirewallIpcContract.URI_SIGNATURES -> fetch(Table.SIGNATURES)
+                        else -> { refreshAll(); break }
+                    }
                 }
             }
         }
