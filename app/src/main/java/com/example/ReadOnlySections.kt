@@ -107,6 +107,19 @@ fun LazyListScope.overviewSection(status: VpnUiStatus) {
             InfoRow("סינון כתובות גלובלי", ReadOnlyLabels.filterMode(set.globalDomainMode))
         }
     }
+    item(key = "ov_connections") {
+        InfoCard("גלישה רק דרך חיבור מסוים", Modifier.testTag("overview_connections")) {
+            InfoRow("רשימה גלובלית", ReadOnlyLabels.connectionNames(set.allowedConnections, set.knownConnections))
+            InfoRow("אפליקציות עם רשימה משלהן", set.appAllowedConnections.size.toString())
+            if (set.allowedConnections.isNotEmpty() && d.connectionKey.isEmpty()) {
+                Text(
+                    "החיבור הנוכחי אינו מזוהה, ולכן הגלישה חסומה. לזיהוי שם Wi-Fi יש לאשר הרשאת מיקום (בלשונית הגדרות).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
     item(key = "ov_signature") {
         InfoCard("הגנת חתימה מתקדמת", Modifier.testTag("overview_signature")) {
             InfoRow("מצב", ReadOnlyLabels.onOff(set.advancedSignatureProtection))
@@ -116,6 +129,7 @@ fun LazyListScope.overviewSection(status: VpnUiStatus) {
     item(key = "ov_network") {
         InfoCard("פרטי רשת", Modifier.testTag("overview_network_details")) {
             InfoRow("ממשק", d.interfaceName.ifBlank { "—" })
+            InfoRow("חיבור נוכחי", d.connectionLabel.ifBlank { "לא מזוהה" })
             InfoRow("שרתי DNS", d.dnsServers.joinToString(", ").ifBlank { "—" })
             InfoRow("בדיקת זיהוי אחרונה", timeOf(d.lastProbeMs))
             InfoRow("תעודת נטפרי", ReadOnlyLabels.yesNo(d.netfreeCert))
@@ -201,6 +215,7 @@ private fun AppInfoCard(app: UiApp, effective: AppRuleAction) {
             InfoRow("סינון כתובות לאפליקציה", ReadOnlyLabels.filterMode(rule.domainFilterMode))
         }
         if (app.domainRuleCount > 0) InfoRow("כתובות אישיות", app.domainRuleCount.toString())
+        if (app.allowedConnections.isNotEmpty()) InfoRow("רק דרך", app.allowedConnections)
         if (app.signatureProtected) InfoRow("הגנת חתימה", "שמורה")
     }
 }
@@ -230,7 +245,7 @@ fun LazyListScope.domainsSection(rules: List<UiDomainRule>, apps: List<UiApp>) {
 
 // ---- Settings -------------------------------------------------------------------------------------------------
 
-fun LazyListScope.settingsSection(status: VpnUiStatus) {
+fun LazyListScope.settingsSection(status: VpnUiStatus, locationGranted: Boolean, onRequestLocation: () -> Unit) {
     val s = status.settings
     item(key = "set_all") {
         InfoCard("הגדרות", Modifier.testTag("readonly_settings")) {
@@ -243,6 +258,22 @@ fun LazyListScope.settingsSection(status: VpnUiStatus) {
             InfoRow("מארח בדיקת אתרוג", s.etrogHost.ifBlank { "—" })
             InfoRow("מילות מפתח לאתרוג", s.etrogKeywords.ifBlank { "—" })
             InfoRow("הגנת חתימה מתקדמת", ReadOnlyLabels.onOff(s.advancedSignatureProtection))
+        }
+    }
+    item(key = "set_location") {
+        InfoCard("זיהוי שם רשת Wi-Fi", Modifier.testTag("readonly_location")) {
+            Text(
+                "אנדרואיד מסתיר את שם רשת ה-Wi-Fi בלי הרשאת מיקום. ההרשאה משמשת רק לקריאת שם הרשת, לצורך 'גלישה רק דרך חיבור מסוים'.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            InfoRow("הרשאת מיקום", if (locationGranted) "אושרה" else "לא אושרה")
+            if (!locationGranted) {
+                androidx.compose.material3.OutlinedButton(
+                    onClick = onRequestLocation,
+                    modifier = Modifier.fillMaxWidth().testTag("request_location_btn")
+                ) { Text("אשר הרשאת מיקום") }
+            }
         }
     }
 }

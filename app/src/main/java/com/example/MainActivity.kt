@@ -135,6 +135,21 @@ private fun VpnActivatorScreen() {
         }
     }
 
+    // Only used to let Android reveal the Wi-Fi network's name; it changes no firewall setting.
+    var locationGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val locationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { granted ->
+            locationGranted = granted
+            scheduleBurstRefresh()
+        }
+    )
+
     val toggleVpn: () -> Unit = {
         if (vpnActive) {
             FirewallVpnService.stopService(context)
@@ -181,7 +196,9 @@ private fun VpnActivatorScreen() {
                     )
                     ViewTab.DOMAINS -> domainsSection(domainRules, apps)
                     ViewTab.LOGS -> connectionLogSection(logs, logFilter) { logFilter = it }
-                    ViewTab.SETTINGS -> settingsSection(vpnStatus)
+                    ViewTab.SETTINGS -> settingsSection(vpnStatus, locationGranted) {
+                        locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                    }
                 }
             }
         }

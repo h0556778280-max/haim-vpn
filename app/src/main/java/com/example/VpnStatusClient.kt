@@ -23,10 +23,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
+import com.example.data.model.ConnectionIdentity
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
+import com.example.data.model.KnownConnection
 import com.example.data.model.LogGroupingMode
 import com.example.data.model.NetworkTransport
 import com.example.ipc.FirewallIpcContract
@@ -136,7 +138,10 @@ object VpnStatusClient {
                             runCatching { FilterProvider.valueOf(n) }.getOrNull()
                         },
                         advancedSignatureProtection = c.int("set_advanced_sig_protection") == 1,
-                        protectedSignatureCount = c.int("protected_sig_count")
+                        protectedSignatureCount = c.int("protected_sig_count"),
+                        allowedConnections = ConnectionIdentity.decodeSet(c.str("set_allowed_connections")),
+                        appAllowedConnections = ConnectionIdentity.decodeAppMap(c.str("set_app_allowed_connections")),
+                        knownConnections = ConnectionIdentity.decodeKnown(c.str("set_known_connections"))
                     ),
                     details = UiNetworkDetails(
                         interfaceName = c.str("net_iface").orEmpty(),
@@ -144,7 +149,9 @@ object VpnStatusClient {
                         lastProbeMs = c.long("net_probe_ts"),
                         netfreeCert = c.int("net_nf_cert") == 1,
                         etrogCert = c.int("net_etrog_cert") == 1,
-                        localCa = c.int("net_local_ca_installed") == 1
+                        localCa = c.int("net_local_ca_installed") == 1,
+                        connectionKey = c.str("net_connection_key").orEmpty(),
+                        connectionLabel = c.str("net_connection_label").orEmpty()
                     )
                 )
             } ?: VpnUiStatus()
@@ -174,6 +181,14 @@ object VpnStatusClient {
                     if (!pkg.isNullOrBlank()) domainCounts[pkg] = (domainCounts[pkg] ?: 0) + 1
                 }
             }
+            var appConnections: Map<String, Set<String>> = emptyMap()
+            var knownConnections: List<KnownConnection> = emptyList()
+            queryProvider(context, FirewallIpcContract.URI_STATUS) { c ->
+                if (c.moveToFirst()) {
+                    appConnections = ConnectionIdentity.decodeAppMap(c.str("set_app_allowed_connections"))
+                    knownConnections = ConnectionIdentity.decodeKnown(c.str("set_known_connections"))
+                }
+            }
             val signed = HashSet<String>()
             queryProvider(context, FirewallIpcContract.URI_SIGNATURES) { c ->
                 while (c.moveToNext()) c.str("package_name")?.let(signed::add)
@@ -189,7 +204,10 @@ object VpnStatusClient {
                                 isSystem = c.int("is_system") == 1,
                                 rule = rules[pkg],
                                 domainRuleCount = domainCounts[pkg] ?: 0,
-                                signatureProtected = pkg in signed
+                                signatureProtected = pkg in signed,
+                                allowedConnections = ReadOnlyLabels.connectionNames(
+                                    appConnections[pkg].orEmpty(), knownConnections
+                                ).takeIf { appConnections[pkg].orEmpty().isNotEmpty() }.orEmpty()
                             )
                         )
                     }

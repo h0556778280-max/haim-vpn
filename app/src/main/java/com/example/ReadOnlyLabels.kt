@@ -46,6 +46,13 @@ object ReadOnlyLabels {
 
     fun onOff(on: Boolean) = if (on) "פעיל" else "כבוי"
 
+    /** Names of the selected connections, using the known labels where available. */
+    fun connectionNames(keys: Set<String>, known: List<com.example.data.model.KnownConnection>): String {
+        if (keys.isEmpty()) return "ללא הגבלה"
+        val labels = known.associate { it.key to it.label }
+        return keys.map { labels[it] ?: com.example.data.model.ConnectionIdentity.fallbackLabel(it) }.sorted().joinToString(", ")
+    }
+
     fun yesNo(yes: Boolean) = if (yes) "כן" else "לא"
 
     /** Rule pattern with its path, as typed by the user. */

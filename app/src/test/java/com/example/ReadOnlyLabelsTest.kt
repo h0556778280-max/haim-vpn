@@ -67,4 +67,10 @@ class ReadOnlyLabelsTest {
         assertEquals("512B", ReadOnlyLabels.bytes(512))
         assertEquals("1.5KB", ReadOnlyLabels.bytes(1536))
     }
+
+    @Test fun connectionNamesUseKnownLabelsAndFallBack() {
+        val known = listOf(com.example.data.model.KnownConnection("wifi:Home", "Wi-Fi: Home", NetworkTransport.WIFI))
+        assertEquals("ללא הגבלה", ReadOnlyLabels.connectionNames(emptySet(), known))
+        assertEquals("SIM 7, Wi-Fi: Home", ReadOnlyLabels.connectionNames(setOf("wifi:Home", "sim:7"), known))
+    }
 }

@@ -3,6 +3,7 @@ package com.example
 import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainFilterMode
+import com.example.data.model.KnownConnection
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
@@ -32,7 +33,10 @@ data class UiSettings(
     val etrogKeywords: String = "",
     val manualProvider: FilterProvider? = null,
     val advancedSignatureProtection: Boolean = false,
-    val protectedSignatureCount: Int = 0
+    val protectedSignatureCount: Int = 0,
+    val allowedConnections: Set<String> = emptySet(),
+    val appAllowedConnections: Map<String, Set<String>> = emptyMap(),
+    val knownConnections: List<KnownConnection> = emptyList()
 )
 
 /** Technical details of the current network and the certificates relevant to filtering. */
@@ -42,7 +46,9 @@ data class UiNetworkDetails(
     val lastProbeMs: Long = 0L,
     val netfreeCert: Boolean = false,
     val etrogCert: Boolean = false,
-    val localCa: Boolean = false
+    val localCa: Boolean = false,
+    val connectionKey: String = "",
+    val connectionLabel: String = ""
 )
 
 /** An app's own rule. Null on [UiApp.rule] means the app was never configured and only the defaults apply. */
@@ -61,7 +67,9 @@ data class UiApp(
     val isSystem: Boolean,
     val rule: UiAppRule?,
     val domainRuleCount: Int,
-    val signatureProtected: Boolean
+    val signatureProtected: Boolean,
+    /** Names of this app's own "only through these connections" list; empty when it follows the global list. */
+    val allowedConnections: String = ""
 )
 
 data class UiDomainRule(
