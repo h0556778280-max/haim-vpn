@@ -129,38 +129,51 @@ fun StatusPill(
     }
 }
 
+/** One option of a [SegmentedSelector]. */
+private class Segment<T>(val value: T, val label: String, val tint: Color, val tag: String? = null)
+
+/**
+ * Shared pill-shaped single-choice row behind the action, match-mode and subpath selectors.
+ * Each segment is a radio-style button; [tag] (when set) is exposed as a test tag.
+ */
 @Composable
-fun CompactActionSelector(
-    selected: AppRuleAction,
-    options: List<AppRuleAction>,
-    onSelect: (AppRuleAction) -> Unit,
-    modifier: Modifier = Modifier
+private fun <T> SegmentedSelector(
+    segments: List<Segment<T>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier,
+    outerCorner: Dp,
+    innerCorner: Dp,
+    borderAlpha: Float,
+    minHeight: Dp,
+    horizontalPadding: Dp
 ) {
+    val outer = RoundedCornerShape(outerCorner)
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(outer)
             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = borderAlpha), outer)
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        options.forEach { option ->
-            val isSelected = option == selected
-            val tint = actionColor(option)
+        segments.forEach { seg ->
+            val isSelected = seg.value == selected
+            var box = Modifier
+                .weight(1f)
+                .defaultMinSize(minHeight = minHeight)
+                .clip(RoundedCornerShape(innerCorner))
+                .background(if (isSelected) seg.tint.copy(alpha = 0.22f) else Color.Transparent)
+                .clickable(role = Role.RadioButton) { onSelect(seg.value) }
+            if (seg.tag != null) box = box.testTag(seg.tag)
             Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 40.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (isSelected) tint.copy(alpha = 0.22f) else Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(option) }
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                modifier = box.padding(horizontal = horizontalPadding, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = option.shortHebrewLabel(),
+                    text = seg.label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (isSelected) seg.tint else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -168,6 +181,20 @@ fun CompactActionSelector(
             }
         }
     }
+}
+
+@Composable
+fun CompactActionSelector(
+    selected: AppRuleAction,
+    options: List<AppRuleAction>,
+    onSelect: (AppRuleAction) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val segments = options.map { Segment(it, it.shortHebrewLabel(), actionColor(it)) }
+    SegmentedSelector(
+        segments, selected, onSelect, modifier,
+        outerCorner = 12.dp, innerCorner = 10.dp, borderAlpha = 0.6f, minHeight = 40.dp, horizontalPadding = 4.dp
+    )
 }
 
 @Composable
@@ -177,43 +204,20 @@ fun DomainMatchModeToggle(
     modifier: Modifier = Modifier,
     testTagPrefix: String = "match_mode"
 ) {
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        DomainMatchMode.entries.forEach { mode ->
-            val isSelected = mode == selected
-            val tint = if (mode == DomainMatchMode.FLEXIBLE) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.secondary
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (isSelected) tint.copy(alpha = 0.22f) else Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(mode) }
-                    .testTag("${testTagPrefix}_${mode.name.lowercase()}")
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = mode.shortHebrewLabel(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
+    val flexibleTint = MaterialTheme.colorScheme.primary
+    val exactTint = MaterialTheme.colorScheme.secondary
+    val segments = DomainMatchMode.entries.map {
+        Segment(
+            it,
+            it.shortHebrewLabel(),
+            if (it == DomainMatchMode.FLEXIBLE) flexibleTint else exactTint,
+            "${testTagPrefix}_${it.name.lowercase()}"
+        )
     }
+    SegmentedSelector(
+        segments, selected, onSelect, modifier,
+        outerCorner = 10.dp, innerCorner = 8.dp, borderAlpha = 0.55f, minHeight = 48.dp, horizontalPadding = 8.dp
+    )
 }
 
 @Composable
@@ -223,45 +227,12 @@ fun SubpathMatchToggle(
     modifier: Modifier = Modifier,
     testTagPrefix: String = "subpath_mode"
 ) {
-    val options = listOf(
-        true to "כולל כתובות מתחת",
-        false to "נתיב זה בלבד"
+    val segments = listOf(
+        Segment(true, "כולל כתובות מתחת", MaterialTheme.colorScheme.tertiary, "${testTagPrefix}_subpaths"),
+        Segment(false, "נתיב זה בלבד", MaterialTheme.colorScheme.secondary, "${testTagPrefix}_exact")
     )
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-            .padding(2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        options.forEach { (value, label) ->
-            val isSelected = value == includeSubpaths
-            val tint = if (value) {
-                MaterialTheme.colorScheme.tertiary
-            } else {
-                MaterialTheme.colorScheme.secondary
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (isSelected) tint.copy(alpha = 0.22f) else Color.Transparent)
-                    .clickable(role = Role.RadioButton) { onSelect(value) }
-                    .testTag("${testTagPrefix}_${if (value) "subpaths" else "exact"}")
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelected) tint else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
+    SegmentedSelector(
+        segments, includeSubpaths, onSelect, modifier,
+        outerCorner = 10.dp, innerCorner = 8.dp, borderAlpha = 0.55f, minHeight = 48.dp, horizontalPadding = 8.dp
+    )
 }
