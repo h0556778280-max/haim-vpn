@@ -1,6 +1,7 @@
 package com.example.settings.ui.screens
 
 import android.net.Uri
+import com.example.settings.ui.components.screenPadding
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -79,7 +80,7 @@ fun LogsAndSettingsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = screenPadding(), vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(

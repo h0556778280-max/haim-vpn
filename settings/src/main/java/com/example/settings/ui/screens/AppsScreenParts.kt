@@ -1,5 +1,6 @@
 package com.example.settings.ui.screens
 
+import com.example.settings.ui.components.isCompactWidth
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -102,22 +103,25 @@ internal fun SystemAppsQuickActions(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val compact = isCompactWidth()
+            BulkButtonsLayout(compact) { m ->
                 BulkButton(
                     "הכל פתוח", "system_allow_all_btn",
                     ButtonDefaults.filledTonalButtonColors(
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.primary
-                    )
+                    ),
+                    m
                 ) { onApplyToAll(AppRuleAction.ALLOW) }
                 BulkButton(
                     "הכל סגור", "system_block_all_btn",
                     ButtonDefaults.filledTonalButtonColors(
                         containerColor = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.error
-                    )
+                    ),
+                    m
                 ) { onApplyToAll(AppRuleAction.BLOCK) }
-                BulkButton("אפס חריגים", "system_reset_all_btn", ButtonDefaults.filledTonalButtonColors()) {
+                BulkButton("אפס חריגים", "system_reset_all_btn", ButtonDefaults.filledTonalButtonColors(), m) {
                     onReset(defaultSystemAction)
                 }
             }
@@ -125,19 +129,29 @@ internal fun SystemAppsQuickActions(
     }
 }
 
+/** Three bulk buttons side by side, or stacked when the screen is too narrow for their labels. */
 @Composable
-private fun RowScope.BulkButton(
+private fun BulkButtonsLayout(compact: Boolean, content: @Composable (Modifier) -> Unit) {
+    if (compact) {
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) { content(Modifier.fillMaxWidth()) }
+    } else {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) { content(Modifier.weight(1f)) }
+    }
+}
+
+@Composable
+private fun BulkButton(
     text: String,
     tag: String,
     colors: androidx.compose.material3.ButtonColors,
+    modifier: Modifier,
     onClick: () -> Unit
 ) {
     FilledTonalButton(
         onClick = onClick,
         colors = colors,
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-        modifier = Modifier
-            .weight(1f)
+        modifier = modifier
             .defaultMinSize(minHeight = 44.dp)
             .testTag(tag)
     ) {

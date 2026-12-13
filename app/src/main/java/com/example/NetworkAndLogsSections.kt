@@ -48,7 +48,7 @@ fun NetworkCard(network: UiNetwork, modifier: Modifier = Modifier) {
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = modifier.fillMaxWidth().testTag("network_card")
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(modifier = Modifier.padding(if (isCompactScreen()) 10.dp else 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("רשת נוכחית", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
                 text = label,

@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.defaultMinSize
@@ -164,18 +165,19 @@ internal fun AppLogFilterButton(
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun LogToolbar(filter: LogFilter, onFilter: (LogFilter) -> Unit, onClear: () -> Unit) {
-    Row(
+    // FlowRow: on a very narrow screen the chips wrap to a second line instead of overflowing.
+    FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(filter == LogFilter.ALL, { onFilter(LogFilter.ALL) }, { Text("הכל") })
-            FilterChip(filter == LogFilter.BLOCKED, { onFilter(LogFilter.BLOCKED) }, { Text("חסום") })
-            FilterChip(filter == LogFilter.ALLOWED, { onFilter(LogFilter.ALLOWED) }, { Text("מותר") })
-        }
+        FilterChip(filter == LogFilter.ALL, { onFilter(LogFilter.ALL) }, { Text("הכל") })
+        FilterChip(filter == LogFilter.BLOCKED, { onFilter(LogFilter.BLOCKED) }, { Text("חסום") })
+        FilterChip(filter == LogFilter.ALLOWED, { onFilter(LogFilter.ALLOWED) }, { Text("מותר") })
         IconButton(onClick = onClear, modifier = Modifier.size(48.dp).testTag("clear_logs_button")) {
             Icon(
                 imageVector = Icons.Default.DeleteSweep,

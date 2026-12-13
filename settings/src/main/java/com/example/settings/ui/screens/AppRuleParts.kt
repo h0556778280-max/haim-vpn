@@ -1,6 +1,7 @@
 package com.example.settings.ui.screens
 
 import android.graphics.drawable.Drawable
+import com.example.settings.ui.components.isCompactWidth
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -91,15 +92,23 @@ internal fun AppRuleRowCard(
             .clickable(onClick = onOpenDetail)
             .testTag("app_card_${item.app.packageName}")
     ) {
+        val compact = isCompactWidth()
+        val statusPill: @Composable () -> Unit = {
+            StatusPill(text = item.effectiveActionNow.hebrewLabel(), color = actionColor(item.effectiveActionNow))
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)
         ) {
-            AppIconImage(drawable = icon, contentDescription = item.app.label, size = 38.dp)
-            AppTitleBlock(item, perAppDomainsCount, isSignatureProtected, modifier = Modifier.weight(1f))
-            StatusPill(text = item.effectiveActionNow.hebrewLabel(), color = actionColor(item.effectiveActionNow))
-            IconButton(onClick = onOpenDetail, modifier = Modifier.size(48.dp)) {
+            AppIconImage(drawable = icon, contentDescription = item.app.label, size = if (compact) 30.dp else 38.dp)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AppTitleBlock(item, perAppDomainsCount, isSignatureProtected)
+                // On a very narrow screen the status pill moves under the title instead of squeezing it.
+                if (compact) statusPill()
+            }
+            if (!compact) statusPill()
+            IconButton(onClick = onOpenDetail, modifier = Modifier.size(if (compact) 44.dp else 48.dp)) {
                 Icon(
                     imageVector = Icons.Default.Tune,
                     contentDescription = "כללים לפי רשת עבור ${item.app.label}",
@@ -192,7 +201,7 @@ internal fun AppRuleDetailSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = if (isCompactWidth()) 8.dp else 16.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

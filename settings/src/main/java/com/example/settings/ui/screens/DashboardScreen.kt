@@ -1,6 +1,7 @@
 package com.example.settings.ui.screens
 
 import androidx.compose.animation.animateColorAsState
+import com.example.settings.ui.components.screenPadding
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -96,7 +97,7 @@ fun DashboardScreen(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = screenPadding(), vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(

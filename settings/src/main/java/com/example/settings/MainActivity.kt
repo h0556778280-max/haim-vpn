@@ -1,6 +1,7 @@
 package com.example.settings
 
 import android.os.Bundle
+import com.example.settings.ui.components.isCompactWidth
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -66,14 +67,14 @@ const val ROUTE_APPS = "apps"
 const val ROUTE_DOMAINS = "domains"
 const val ROUTE_LOGS = "logs"
 
-private data class NavDestination(
+internal data class NavDestination(
     val route: String,
     val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 )
 
-private val NAV_DESTINATIONS = listOf(
+internal val NAV_DESTINATIONS = listOf(
     NavDestination(ROUTE_DASHBOARD, R.string.nav_dashboard, Icons.Filled.Shield, Icons.Outlined.Shield),
     NavDestination(ROUTE_APPS, R.string.nav_apps, Icons.Filled.Apps, Icons.Outlined.Apps),
     NavDestination(ROUTE_DOMAINS, R.string.nav_domains, Icons.Filled.Language, Icons.Outlined.Language),
@@ -152,7 +153,9 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && isCompactWidth()) {
+                    CompactNavBar(currentRoute, navigateTo)
+                } else if (!useRail) {
                     NavigationBar {
                         NAV_DESTINATIONS.forEach { dest ->
                             val selected = currentRoute == dest.route

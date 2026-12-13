@@ -30,7 +30,7 @@ internal fun SectionCard(
     container: Color = MaterialTheme.colorScheme.surface,
     corner: Dp = 16.dp,
     spacing: Dp = 8.dp,
-    padding: Dp = 14.dp,
+    padding: Dp = Dp.Unspecified,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Card(
@@ -39,7 +39,7 @@ internal fun SectionCard(
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(padding),
+            modifier = Modifier.padding(if (padding == Dp.Unspecified) cardPadding() else cardPadding(padding)),
             verticalArrangement = Arrangement.spacedBy(spacing),
             content = content
         )

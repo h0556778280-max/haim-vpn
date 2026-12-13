@@ -1,6 +1,7 @@
 package com.example.settings.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import com.example.settings.ui.components.screenPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,7 +65,7 @@ fun DomainsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = screenPadding(), vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(

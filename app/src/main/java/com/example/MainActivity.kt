@@ -161,8 +161,8 @@ private fun VpnActivatorScreen() {
         ) {
             LazyColumn(
                 modifier = Modifier.widthIn(max = 480.dp).fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = if (isCompactScreen()) PaddingValues(horizontal = 8.dp, vertical = 8.dp) else PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isCompactScreen()) 6.dp else 10.dp)
             ) {
                 item(key = "toggle") { VpnToggleCard(vpnActive, vpnStatus.lastError, accentColor, toggleVpn) }
                 item(key = "network") { NetworkCard(vpnStatus.network) }
@@ -179,6 +179,7 @@ private fun VpnToggleCard(
     accentColor: Color,
     onToggle: () -> Unit
 ) {
+    val compact = isCompactScreen()
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -202,13 +203,13 @@ private fun VpnToggleCard(
                         )
                     )
                 )
-                .padding(horizontal = 20.dp, vertical = 28.dp),
+                .padding(horizontal = if (compact) 10.dp else 20.dp, vertical = if (compact) 12.dp else 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 14.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(72.dp)
+                    .size(if (compact) 44.dp else 72.dp)
                     .clip(CircleShape)
                     .background(accentColor.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center
@@ -217,27 +218,29 @@ private fun VpnToggleCard(
                     imageVector = if (vpnActive) Icons.Default.VerifiedUser else Icons.Default.Shield,
                     contentDescription = if (vpnActive) "VPN פעיל" else "VPN כבוי",
                     tint = accentColor,
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(if (compact) 24.dp else 38.dp)
                 )
             }
 
             Text(
                 text = if (vpnActive) "VPN פעיל" else "VPN כבוי",
-                style = MaterialTheme.typography.headlineSmall,
+                style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
             )
 
-            Text(
-                text = if (vpnActive) {
-                    "חומת הרשת מסננת כעת את כל התעבורה במכשיר."
-                } else {
-                    "לחץ להפעלת סינון ה-VPN המקומי."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
+            if (!compact) {
+                Text(
+                    text = if (vpnActive) {
+                        "חומת הרשת מסננת כעת את כל התעבורה במכשיר."
+                    } else {
+                        "לחץ להפעלת סינון ה-VPN המקומי."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
 
             lastError?.let { err ->
                 Text(
@@ -248,7 +251,7 @@ private fun VpnToggleCard(
                 )
             }
 
-            Spacer(Modifier.height(4.dp))
+            if (!compact) Spacer(Modifier.height(4.dp))
 
             Button(
                 onClick = onToggle,
@@ -265,10 +268,10 @@ private fun VpnToggleCard(
                     }
                 ),
                 shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(vertical = 16.dp, horizontal = 20.dp),
+                contentPadding = PaddingValues(vertical = if (compact) 10.dp else 16.dp, horizontal = if (compact) 12.dp else 20.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .defaultMinSize(minHeight = 56.dp)
+                    .defaultMinSize(minHeight = if (compact) 48.dp else 56.dp)
                     .testTag("vpn_toggle_button")
             ) {
                 Icon(
