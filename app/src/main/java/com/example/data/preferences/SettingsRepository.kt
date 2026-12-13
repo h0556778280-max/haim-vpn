@@ -11,7 +11,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppRuleAction
 import com.example.data.model.DomainFilterMode
 import com.example.data.model.DomainMatchMode
+import com.example.data.model.ConnectionIdentity
 import com.example.data.model.FilterProvider
+import com.example.data.model.KnownConnection
 import com.example.data.model.LogGroupingMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -32,7 +34,13 @@ data class FirewallSettings(
     val etrogProbeHost: String = "welcome.etrog.net.il",
     val etrogKeywords: String = "etrog,rimon,netspark",
     val manualProviderOverride: FilterProvider? = null,
-    val advancedSignatureProtection: Boolean = false
+    val advancedSignatureProtection: Boolean = false,
+    /** Global "browse only through these connections" list. Empty = no restriction. */
+    val allowedConnections: Set<String> = emptySet(),
+    /** Per-app lists; an app's own non-empty list replaces the global one for that app. */
+    val appAllowedConnections: Map<String, Set<String>> = emptyMap(),
+    /** Connections seen so far (and ones typed in by hand), offered as choices in the settings app. */
+    val knownConnections: List<KnownConnection> = emptyList()
 )
 
 class SettingsRepository(private val context: Context) {
@@ -52,12 +60,16 @@ class SettingsRepository(private val context: Context) {
         val ETROG_KEYWORDS = stringPreferencesKey("etrog_keywords")
         val MANUAL_PROVIDER = stringPreferencesKey("manual_provider")
         val ADVANCED_SIGNATURE_PROTECTION = booleanPreferencesKey("advanced_signature_protection")
+        val ALLOWED_CONNECTIONS = stringPreferencesKey("allowed_connections")
+        val APP_ALLOWED_CONNECTIONS = stringPreferencesKey("app_allowed_connections")
+        val KNOWN_CONNECTIONS = stringPreferencesKey("known_connections")
     }
 
     private companion object {
         const val DEFAULT_NETFREE_URL = "https://api.internal.netfree.link/user/0"
         const val DEFAULT_ETROG_HOST = "welcome.etrog.net.il"
         const val DEFAULT_ETROG_KEYWORDS = "etrog,rimon,netspark"
+        const val MAX_KNOWN_CONNECTIONS = 40
 
         /** Stored actions must never be INHERIT at the top level: fall back to BLOCK (default-deny). */
         fun concrete(action: AppRuleAction) = if (action == AppRuleAction.INHERIT) AppRuleAction.BLOCK else action
@@ -87,7 +99,10 @@ class SettingsRepository(private val context: Context) {
             etrogProbeHost = p[Keys.ETROG_PROBE_HOST] ?: DEFAULT_ETROG_HOST,
             etrogKeywords = p[Keys.ETROG_KEYWORDS] ?: DEFAULT_ETROG_KEYWORDS,
             manualProviderOverride = p.enum<FilterProvider>(Keys.MANUAL_PROVIDER),
-            advancedSignatureProtection = p[Keys.ADVANCED_SIGNATURE_PROTECTION] ?: false
+            advancedSignatureProtection = p[Keys.ADVANCED_SIGNATURE_PROTECTION] ?: false,
+            allowedConnections = ConnectionIdentity.decodeSet(p[Keys.ALLOWED_CONNECTIONS]),
+            appAllowedConnections = ConnectionIdentity.decodeAppMap(p[Keys.APP_ALLOWED_CONNECTIONS]),
+            knownConnections = ConnectionIdentity.decodeKnown(p[Keys.KNOWN_CONNECTIONS])
         )
     }
 
@@ -121,6 +136,34 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAdvancedSignatureProtection(enabled: Boolean) =
         edit { it[Keys.ADVANCED_SIGNATURE_PROTECTION] = enabled }
 
+    suspend fun setAllowedConnections(keys: Set<String>) =
+        edit { it[Keys.ALLOWED_CONNECTIONS] = ConnectionIdentity.encodeSet(keys) }
+
+    /** Sets (or, with an empty set, clears) one app's own list. */
+    suspend fun setAppAllowedConnections(packageName: String, keys: Set<String>) = edit { p ->
+        val map = ConnectionIdentity.decodeAppMap(p[Keys.APP_ALLOWED_CONNECTIONS]).toMutableMap()
+        if (keys.isEmpty()) map.remove(packageName) else map[packageName] = keys
+        p[Keys.APP_ALLOWED_CONNECTIONS] = ConnectionIdentity.encodeAppMap(map)
+    }
+
+    /** Adds or renames a known connection; the list is kept short by dropping the oldest unused entries. */
+    suspend fun rememberConnection(connection: KnownConnection) = edit { p ->
+        val list = ConnectionIdentity.decodeKnown(p[Keys.KNOWN_CONNECTIONS]).toMutableList()
+        val i = list.indexOfFirst { it.key == connection.key }
+        if (i >= 0) {
+            if (list[i] == connection) return@edit
+            list[i] = connection
+        } else {
+            list.add(connection)
+        }
+        p[Keys.KNOWN_CONNECTIONS] = ConnectionIdentity.encodeKnown(list.takeLast(MAX_KNOWN_CONNECTIONS))
+    }
+
+    suspend fun forgetConnection(key: String) = edit { p ->
+        val list = ConnectionIdentity.decodeKnown(p[Keys.KNOWN_CONNECTIONS]).filter { it.key != key }
+        p[Keys.KNOWN_CONNECTIONS] = ConnectionIdentity.encodeKnown(list)
+    }
+
     suspend fun updateProbeConfig(netfreeProbeUrl: String, etrogProbeHost: String, etrogKeywords: String) =
         edit { putProbeConfig(it, netfreeProbeUrl, etrogProbeHost, etrogKeywords) }
 
@@ -136,6 +179,9 @@ class SettingsRepository(private val context: Context) {
         putProbeConfig(p, settings.netfreeProbeUrl, settings.etrogProbeHost, settings.etrogKeywords)
         putProvider(p, settings.manualProviderOverride)
         p[Keys.ADVANCED_SIGNATURE_PROTECTION] = settings.advancedSignatureProtection
+        p[Keys.ALLOWED_CONNECTIONS] = ConnectionIdentity.encodeSet(settings.allowedConnections)
+        p[Keys.APP_ALLOWED_CONNECTIONS] = ConnectionIdentity.encodeAppMap(settings.appAllowedConnections)
+        p[Keys.KNOWN_CONNECTIONS] = ConnectionIdentity.encodeKnown(settings.knownConnections)
     }
 
     private fun putProvider(p: MutablePreferences, provider: FilterProvider?) {

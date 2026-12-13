@@ -31,6 +31,9 @@ class AppContainer(application: Application) {
     )
 
     init {
+        networkDetector.onConnectionSeen = { connection ->
+            appScope.launch { runCatching { settingsRepository.rememberConnection(connection) } }
+        }
         appScope.launch {
             runCatching { networkDetector.start() }
             settingsRepository.settingsFlow.collect { settings ->

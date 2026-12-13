@@ -84,6 +84,7 @@ class FirewallControlProvider : ContentProvider() {
         val cursor = when (uriMatcher.match(uri)) {
             CODE_STATUS -> {
                 c.networkDetector.refreshCaCertStatus()
+                c.networkDetector.refreshConnectionIdentity()
                 ProviderTables.status.cursor(
                     listOf(
                         StatusSnapshot(

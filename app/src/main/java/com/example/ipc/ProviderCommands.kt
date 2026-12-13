@@ -5,7 +5,9 @@ import android.os.Bundle
 import com.example.AppContainer
 import com.example.data.model.AppRuleAction
 import com.example.data.model.ConditionScope
+import com.example.data.model.ConnectionIdentity
 import com.example.data.model.DomainFilterMode
+import com.example.data.model.KnownConnection
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
@@ -129,6 +131,34 @@ internal object ProviderCommands {
         ) {
             string(FirewallIpcContract.KEY_PACKAGE_NAME)?.takeIf { it.isNotBlank() }
                 ?.let { container.repository.resetAppToDefault(it) }
+        },
+        FirewallIpcContract.METHOD_SET_ALLOWED_CONNECTIONS to command(status) {
+            container.settingsRepository.setAllowedConnections(
+                ConnectionIdentity.decodeSet(string(FirewallIpcContract.KEY_CONNECTIONS))
+            )
+        },
+        FirewallIpcContract.METHOD_SET_APP_ALLOWED_CONNECTIONS to command(status) {
+            val pkg = string(FirewallIpcContract.KEY_PACKAGE_NAME)
+            if (!pkg.isNullOrBlank()) {
+                container.settingsRepository.setAppAllowedConnections(
+                    pkg, ConnectionIdentity.decodeSet(string(FirewallIpcContract.KEY_CONNECTIONS))
+                )
+            }
+        },
+        FirewallIpcContract.METHOD_ADD_KNOWN_CONNECTION to command(status) {
+            val key = string(FirewallIpcContract.KEY_CONNECTION_KEY)?.trim().orEmpty()
+            // Only well-formed identifiers can be added by hand (a Wi-Fi name); SIMs are learned from the device.
+            if (key.startsWith("wifi:") && key.length > "wifi:".length) {
+                val label = string(FirewallIpcContract.KEY_CONNECTION_LABEL)?.trim().orEmpty()
+                    .ifBlank { ConnectionIdentity.fallbackLabel(key) }
+                container.settingsRepository.rememberConnection(
+                    KnownConnection(key, label, com.example.data.model.NetworkTransport.WIFI)
+                )
+            }
+        },
+        FirewallIpcContract.METHOD_FORGET_CONNECTION to command(status) {
+            string(FirewallIpcContract.KEY_CONNECTION_KEY)?.takeIf { it.isNotBlank() }
+                ?.let { container.settingsRepository.forgetConnection(it) }
         },
         FirewallIpcContract.METHOD_RESET_SYSTEM_APPS to command(appRules + status) {
             container.repository.resetSystemAppsToDefault(

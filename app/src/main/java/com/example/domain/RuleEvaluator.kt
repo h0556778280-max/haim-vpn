@@ -104,6 +104,19 @@ class RuleEvaluator(private val ownPackageName: String) {
 
     fun getCurrentSettings(): FirewallSettings = snapshotRef.get().settings
 
+    /**
+     * "Browse only through these connections": the app's own list when it has one, otherwise the global list.
+     * Returns the reason to block when a list applies and the current connection is not in it (an unidentifiable
+     * connection never matches, so a restricted app fails closed), or null when traffic may proceed.
+     */
+    fun connectionRestriction(packageName: String?, net: NetworkContext): String? {
+        val snap = snapshotRef.get()
+        if (packageName == snap.ownPackageName) return null
+        val allowed = packageName?.let { snap.settings.appAllowedConnections[it] }?.takeIf { it.isNotEmpty() }
+            ?: snap.settings.allowedConnections
+        return connectionBlockReason(allowed, net)
+    }
+
     // ------------------------------------------------------------------------------------------
     // App-level decision
     // ------------------------------------------------------------------------------------------
@@ -182,6 +195,9 @@ class RuleEvaluator(private val ownPackageName: String) {
          */
         isTlsTraffic: Boolean? = null
     ): EvaluationResult {
+        connectionRestriction(packageName, networkContext)?.let {
+            return EvaluationResult(FlowVerdict.BLOCK, AppRuleAction.BLOCK, it)
+        }
         val (action, mode) = resolveEffectiveAppAction(packageName, networkContext)
         return when (action) {
             AppRuleAction.ALLOW, AppRuleAction.INHERIT -> EvaluationResult(
@@ -323,6 +339,14 @@ class RuleEvaluator(private val ownPackageName: String) {
     }
 
     companion object {
+        /** Pure core of [connectionRestriction]: null when [allowed] is empty or contains the current connection. */
+        fun connectionBlockReason(allowed: Set<String>, net: NetworkContext): String? {
+            if (allowed.isEmpty()) return null
+            if (net.connectionKey.isNotEmpty() && net.connectionKey in allowed) return null
+            val where = net.connectionLabel.ifBlank { if (net.connectionKey.isEmpty()) "חיבור לא מזוהה" else net.connectionKey }
+            return "נחסם: גלישה מותרת רק דרך חיבורים מסוימים ($where)"
+        }
+
         fun scopeMatches(scope: ConditionScope, context: NetworkContext) =
             DomainMatching.scopeMatches(scope, context)
 

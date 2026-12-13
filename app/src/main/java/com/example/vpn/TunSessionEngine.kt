@@ -154,7 +154,12 @@ class TunSessionEngine(
         requestReevaluationOn(repository.appRulesFlow.drop(1), debounceMs = 120L)
         requestReevaluationOn(
             repository.settingsFlow
-                .map { Triple(it.defaultNewAppAction, it.defaultSystemAppAction, it.globalDomainMode) }
+                .map {
+                    listOf(
+                        it.defaultNewAppAction, it.defaultSystemAppAction, it.globalDomainMode,
+                        it.allowedConnections, it.appAllowedConnections
+                    )
+                }
                 .distinctUntilChanged()
                 .drop(1),
             debounceMs = 120L

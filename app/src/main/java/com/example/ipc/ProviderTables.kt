@@ -5,6 +5,7 @@ import com.example.data.db.AppRuleEntity
 import com.example.data.db.AppSignatureEntity
 import com.example.data.db.ConnectionLogEntity
 import com.example.data.db.DomainRuleEntity
+import com.example.data.model.ConnectionIdentity
 import com.example.data.model.InstalledAppInfo
 import com.example.data.model.NetworkContext
 import com.example.data.model.VpnStats
@@ -121,6 +122,8 @@ internal object ProviderTables {
         "net_nf_cert" from { it.net.netfreeCertInstalled.toInt() }
         "net_etrog_cert" from { it.net.etrogCertInstalled.toInt() }
         "net_local_ca_installed" from { it.net.localCaInstalled.toInt() }
+        "net_connection_key" from { it.net.connectionKey }
+        "net_connection_label" from { it.net.connectionLabel }
         "set_vpn_desired" from { it.settings.vpnDesiredEnabled.toInt() }
         "set_default_new_app" from { it.settings.defaultNewAppAction.name }
         "set_default_system_app" from { it.settings.defaultSystemAppAction.name }
@@ -136,5 +139,8 @@ internal object ProviderTables {
         "set_log_grouping_mode" from { it.settings.logGroupingMode.name }
         "set_advanced_sig_protection" from { it.settings.advancedSignatureProtection.toInt() }
         "protected_sig_count" from { it.protectedSignatureCount }
+        "set_allowed_connections" from { ConnectionIdentity.encodeSet(it.settings.allowedConnections) }
+        "set_app_allowed_connections" from { ConnectionIdentity.encodeAppMap(it.settings.appAllowedConnections) }
+        "set_known_connections" from { ConnectionIdentity.encodeKnown(it.settings.knownConnections) }
     }
 }

@@ -63,7 +63,10 @@ data class NetworkContext(
     val isManualProviderOverride: Boolean = false,
     val netfreeCertInstalled: Boolean = false,
     val etrogCertInstalled: Boolean = false,
-    val localCaInstalled: Boolean = false
+    val localCaInstalled: Boolean = false,
+    /** Stable id of the current connection (see ConnectionIdentity); empty when it cannot be identified. */
+    val connectionKey: String = "",
+    val connectionLabel: String = ""
 )
 
 data class InstalledAppInfo(

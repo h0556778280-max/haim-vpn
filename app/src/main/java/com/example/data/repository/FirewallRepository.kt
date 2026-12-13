@@ -37,7 +37,11 @@ class FirewallRepository(
     val installedApps: StateFlow<List<InstalledAppInfo>> = inventory.apps
     private val signatures: SignatureGuard = SignatureGuard(
         context, dao, settingsRepository, ruleEvaluator, inventory, repoScope
-    ) { appRules.latest.remove(it) }
+    ) {
+        appRules.latest.remove(it)
+        // A signature change resets the app completely, including its own "only through these connections" list.
+        repoScope.launch { settingsRepository.setAppAllowedConnections(it, emptySet()) }
+    }
     private val appRules: AppRuleStore = AppRuleStore(dao, settingsRepository, ruleEvaluator, inventory, signatures)
     private val domainRules: DomainRuleStore = DomainRuleStore(dao, ruleEvaluator, appRules, signatures)
 
@@ -117,7 +121,10 @@ class FirewallRepository(
 
     /** Back to defaults: the app's own rule, its per-app domain rules and its recorded signature are removed. */
     suspend fun resetAppToDefault(packageName: String) =
-        withContext(Dispatchers.IO) { dao.resetPackageRulesToDefault(packageName) }
+        withContext(Dispatchers.IO) {
+            dao.resetPackageRulesToDefault(packageName)
+            settingsRepository.setAppAllowedConnections(packageName, emptySet())
+        }
 
     suspend fun applyActionToAllSystemApps(action: AppRuleAction) =
         withContext(Dispatchers.IO) { appRules.applyToAllSystemApps(action) }

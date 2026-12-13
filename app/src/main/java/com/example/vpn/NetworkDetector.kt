@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.telephony.TelephonyManager
 import com.example.data.model.FilterProvider
+import com.example.data.model.KnownConnection
 import com.example.data.model.NetworkContext
 import com.example.data.model.NetworkTransport
 import com.example.data.preferences.FirewallSettings
@@ -38,6 +39,12 @@ class NetworkDetector(
         context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectionResolver = ConnectionResolver(context)
+
+    /** Called once per run for every identifiable connection, so the settings app can offer it as a choice. */
+    @Volatile
+    var onConnectionSeen: (KnownConnection) -> Unit = {}
+    private val announcedConnections = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val _networkContext = MutableStateFlow(NetworkContext())
     val networkContext: StateFlow<NetworkContext> = _networkContext.asStateFlow()
@@ -125,6 +132,22 @@ class NetworkDetector(
 
     fun getBestPhysicalNetwork(): Network? = findBestPhysicalNetwork()
 
+    /**
+     * Cheap re-read of which Wi-Fi / SIM this is. The Wi-Fi name only becomes readable once the location permission is
+     * granted, which no network callback reports, so status queries call this.
+     */
+    fun refreshConnectionIdentity() {
+        val net = underlyingNetwork ?: return
+        val prev = _networkContext.value
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull()
+        val connection = connectionResolver.identify(prev.transport, caps)
+        if (connection.key == prev.connectionKey && connection.label == prev.connectionLabel) return
+        if (connection.key.isNotEmpty() && announcedConnections.add(connection.key)) {
+            onConnectionSeen(KnownConnection(connection.key, connection.label, prev.transport))
+        }
+        _networkContext.value = prev.copy(connectionKey = connection.key, connectionLabel = connection.label)
+    }
+
     fun triggerManualProbe() {
         refreshPhysicalState(triggerProbe = true, forceProbe = true)
     }
@@ -181,6 +204,11 @@ class NetworkDetector(
             NetworkTransport.UNKNOWN -> "ללא חיבור"
         }
 
+        val connection = connectionResolver.identify(transport, caps)
+        if (connection.key.isNotEmpty() && announcedConnections.add(connection.key)) {
+            onConnectionSeen(KnownConnection(connection.key, connection.label, transport))
+        }
+
         val dnsStrings = linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
         val iface = linkProps?.interfaceName.orEmpty()
         val settings = latestSettings.get()
@@ -200,6 +228,8 @@ class NetworkDetector(
             transport = transport,
             isConnected = net != null,
             carrierOrNetworkName = carrierName,
+            connectionKey = connection.key,
+            connectionLabel = connection.label,
             interfaceName = iface,
             dnsServers = dnsStrings,
             // Unknown network = no NetFree/Etrog assumed. A changed network never inherits the old provider.

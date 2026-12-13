@@ -10,6 +10,7 @@ import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
 import com.example.data.model.LogGroupingMode
+import com.example.data.model.ConnectionIdentity
 import com.example.data.preferences.FirewallSettings
 import com.example.domain.RuleEvaluator
 
@@ -65,7 +66,10 @@ object FirewallBackupCodec {
         "etrogProbeHost" to s.etrogProbeHost,
         "etrogKeywords" to s.etrogKeywords,
         "manualProviderOverride" to s.manualProviderOverride?.name,
-        "advancedSignatureProtection" to s.advancedSignatureProtection
+        "advancedSignatureProtection" to s.advancedSignatureProtection,
+        "allowedConnections" to ConnectionIdentity.encodeSet(s.allowedConnections),
+        "appAllowedConnections" to ConnectionIdentity.encodeAppMap(s.appAllowedConnections),
+        "knownConnections" to ConnectionIdentity.encodeKnown(s.knownConnections)
     )
 
     private fun appRuleToJson(r: AppRuleEntity) = linkedMapOf<String, Any?>(
@@ -147,7 +151,11 @@ object FirewallBackupCodec {
             etrogKeywords = text("etrogKeywords", d.etrogKeywords),
             manualProviderOverride = enumOrNull<FilterProvider>(o["manualProviderOverride"]),
             advancedSignatureProtection = o["advancedSignatureProtection"] as? Boolean
-                ?: d.advancedSignatureProtection
+                ?: d.advancedSignatureProtection,
+            // Added later: files made before simply have no connection lists.
+            allowedConnections = ConnectionIdentity.decodeSet(o["allowedConnections"] as? String),
+            appAllowedConnections = ConnectionIdentity.decodeAppMap(o["appAllowedConnections"] as? String),
+            knownConnections = ConnectionIdentity.decodeKnown(o["knownConnections"] as? String)
         )
     }
 
