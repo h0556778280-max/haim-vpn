@@ -1,6 +1,12 @@
 package com.example.settings.ui.screens
 
 import androidx.compose.foundation.horizontalScroll
+import com.example.settings.ui.components.formatTimeOnly
+import com.example.settings.ui.components.StatusPill
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Card
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -291,4 +297,79 @@ internal fun LogEntryDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("סגור") } }
     )
+}
+
+@Composable
+internal fun LogRowCard(
+    entry: GroupedLogEntry,
+    onClick: () -> Unit
+) {
+    val log = entry.representative
+    val statusColor = if (log.allowed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = log.appLabel,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (entry.count > 1) {
+                        StatusPill(
+                            text = "×${entry.count}",
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    StatusPill(
+                        text = if (log.allowed) "מותר" else "חסום",
+                        color = statusColor
+                    )
+                }
+            }
+            Text(
+                text = entry.displayTarget,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = log.reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = formatTimeOnly(log.timestamp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
 }
