@@ -21,7 +21,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.model.AppRuleAction
+import com.example.data.model.ConditionScope
+import com.example.data.model.DomainFilterMode
+import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import com.example.data.model.FilterProvider
+import com.example.data.model.LogGroupingMode
 import com.example.data.model.NetworkTransport
 import com.example.ipc.FirewallIpcContract
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +48,10 @@ data class UiNetwork(
 data class VpnUiStatus(
     val isRunning: Boolean = false,
     val lastError: String? = null,
-    val network: UiNetwork = UiNetwork()
+    val network: UiNetwork = UiNetwork(),
+    val stats: UiStats = UiStats(),
+    val settings: UiSettings = UiSettings(),
+    val details: UiNetworkDetails = UiNetworkDetails()
 )
 
 /** One read-only row of the connection log. */
@@ -86,6 +95,9 @@ object VpnStatusClient {
     private fun Cursor.int(name: String): Int = getColumnIndex(name).let { if (it >= 0) getInt(it) else 0 }
     private fun Cursor.long(name: String): Long = getColumnIndex(name).let { if (it >= 0) getLong(it) else 0L }
 
+    private inline fun <reified E : Enum<E>> Cursor.enum(name: String, fallback: E): E =
+        runCatching { enumValueOf<E>(str(name).orEmpty()) }.getOrDefault(fallback)
+
     suspend fun fetch(context: Context): VpnUiStatus = withContext(Dispatchers.IO) {
         runCatching {
             queryProvider(context, FirewallIpcContract.URI_STATUS) { c ->
@@ -100,10 +112,114 @@ object VpnStatusClient {
                         carrier = c.str("net_carrier").orEmpty(),
                         summary = c.str("net_probe_summary").orEmpty(),
                         manualOverride = c.int("net_manual_override") == 1
+                    ),
+                    stats = UiStats(
+                        activeTcp = c.int("active_tcp"),
+                        activeUdp = c.int("active_udp"),
+                        allowedPackets = c.long("allowed_packets"),
+                        blockedPackets = c.long("blocked_packets"),
+                        bytesForwarded = c.long("bytes_forwarded"),
+                        alwaysOn = c.int("vpn_always_on") == 1
+                    ),
+                    settings = UiSettings(
+                        defaultNewApp = c.enum("set_default_new_app", AppRuleAction.BLOCK),
+                        defaultSystemApp = c.enum("set_default_system_app", AppRuleAction.BLOCK),
+                        globalDomainMode = c.enum("set_global_domain_mode", DomainFilterMode.WHITELIST_ONLY),
+                        domainMatchMode = c.enum("set_domain_match_mode", DomainMatchMode.FLEXIBLE),
+                        logGrouping = c.enum("set_log_grouping_mode", LogGroupingMode.EXACT),
+                        loggingEnabled = c.int("set_logging_enabled") == 1,
+                        autoProbe = c.int("set_auto_probe") == 1,
+                        netfreeUrl = c.str("set_nf_url").orEmpty(),
+                        etrogHost = c.str("set_etrog_host").orEmpty(),
+                        etrogKeywords = c.str("set_etrog_keywords").orEmpty(),
+                        manualProvider = c.str("set_manual_provider")?.let { n ->
+                            runCatching { FilterProvider.valueOf(n) }.getOrNull()
+                        },
+                        advancedSignatureProtection = c.int("set_advanced_sig_protection") == 1,
+                        protectedSignatureCount = c.int("protected_sig_count")
+                    ),
+                    details = UiNetworkDetails(
+                        interfaceName = c.str("net_iface").orEmpty(),
+                        dnsServers = c.str("net_dns").orEmpty().split(',').filter { it.isNotBlank() },
+                        lastProbeMs = c.long("net_probe_ts"),
+                        netfreeCert = c.int("net_nf_cert") == 1,
+                        etrogCert = c.int("net_etrog_cert") == 1,
+                        localCa = c.int("net_local_ca_installed") == 1
                     )
                 )
             } ?: VpnUiStatus()
         }.getOrDefault(VpnUiStatus())
+    }
+
+    /** Installed apps joined with their rules, per-app rule counts and signature protection. */
+    suspend fun fetchApps(context: Context): List<UiApp> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rules = HashMap<String, UiAppRule>()
+            queryProvider(context, FirewallIpcContract.URI_APP_RULES) { c ->
+                while (c.moveToNext()) {
+                    rules[c.str("package_name").orEmpty()] = UiAppRule(
+                        default = c.enum("default_action", AppRuleAction.BLOCK),
+                        wifi = c.enum("wifi_action", AppRuleAction.INHERIT),
+                        cellular = c.enum("cellular_action", AppRuleAction.INHERIT),
+                        netfree = c.enum("netfree_action", AppRuleAction.INHERIT),
+                        etrog = c.enum("etrog_action", AppRuleAction.INHERIT),
+                        domainFilterMode = c.enum("domain_filter_mode", DomainFilterMode.USE_GLOBAL)
+                    )
+                }
+            }
+            val domainCounts = HashMap<String, Int>()
+            queryProvider(context, FirewallIpcContract.URI_DOMAIN_RULES) { c ->
+                while (c.moveToNext()) {
+                    val pkg = c.str("package_name")
+                    if (!pkg.isNullOrBlank()) domainCounts[pkg] = (domainCounts[pkg] ?: 0) + 1
+                }
+            }
+            val signed = HashSet<String>()
+            queryProvider(context, FirewallIpcContract.URI_SIGNATURES) { c ->
+                while (c.moveToNext()) c.str("package_name")?.let(signed::add)
+            }
+            queryProvider(context, FirewallIpcContract.URI_APPS) { c ->
+                buildList {
+                    while (c.moveToNext()) {
+                        val pkg = c.str("package_name").orEmpty()
+                        add(
+                            UiApp(
+                                packageName = pkg,
+                                label = c.str("label").orEmpty().ifBlank { pkg },
+                                isSystem = c.int("is_system") == 1,
+                                rule = rules[pkg],
+                                domainRuleCount = domainCounts[pkg] ?: 0,
+                                signatureProtected = pkg in signed
+                            )
+                        )
+                    }
+                }
+            }.orEmpty().sortedWith(compareBy<UiApp> { it.isSystem }.thenBy { it.label.lowercase() })
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchDomainRules(context: Context): List<UiDomainRule> = withContext(Dispatchers.IO) {
+        runCatching {
+            queryProvider(context, FirewallIpcContract.URI_DOMAIN_RULES) { c ->
+                buildList {
+                    while (c.moveToNext()) {
+                        add(
+                            UiDomainRule(
+                                id = c.long("id"),
+                                pattern = c.str("pattern").orEmpty(),
+                                path = c.str("path_pattern"),
+                                includeSubpaths = c.int("include_subpaths") == 1,
+                                listType = c.enum("list_type", DomainListType.BLACKLIST),
+                                scope = c.enum("scope", ConditionScope.ALWAYS),
+                                matchMode = c.enum("match_mode", DomainMatchMode.FLEXIBLE),
+                                packageName = c.str("package_name")?.takeIf { it.isNotBlank() },
+                                enabled = c.int("enabled") == 1
+                            )
+                        )
+                    }
+                }
+            }.orEmpty()
+        }.getOrDefault(emptyList())
     }
 
     suspend fun fetchLogs(context: Context): List<UiLogRow> = withContext(Dispatchers.IO) {
@@ -133,6 +249,8 @@ object VpnStatusClient {
 class VpnStatusState internal constructor(
     val status: State<VpnUiStatus>,
     val logs: State<List<UiLogRow>>,
+    val apps: State<List<UiApp>>,
+    val domainRules: State<List<UiDomainRule>>,
     val refreshNow: suspend () -> Unit
 )
 
@@ -146,10 +264,18 @@ fun rememberVpnStatus(): VpnStatusState {
     val lifecycleOwner = LocalLifecycleOwner.current
     val status = remember { mutableStateOf(VpnUiStatus()) }
     val logs = remember { mutableStateOf<List<UiLogRow>>(emptyList()) }
+    val apps = remember { mutableStateOf<List<UiApp>>(emptyList()) }
+    val domainRules = remember { mutableStateOf<List<UiDomainRule>>(emptyList()) }
     val ctx0 = context
-    val refresh: suspend () -> Unit = {
+    // Status and log are cheap and also polled; the app / rule tables are only re-read on a change notification.
+    val refreshLight: suspend () -> Unit = {
         status.value = VpnStatusClient.fetch(ctx0)
         logs.value = VpnStatusClient.fetchLogs(ctx0)
+    }
+    val refresh: suspend () -> Unit = {
+        refreshLight()
+        apps.value = VpnStatusClient.fetchApps(ctx0)
+        domainRules.value = VpnStatusClient.fetchDomainRules(ctx0)
     }
     var trigger by remember { mutableIntStateOf(0) }
     val ctx by rememberUpdatedState(context)
@@ -178,11 +304,11 @@ fun rememberVpnStatus(): VpnStatusState {
     LaunchedEffect(Unit) {
         while (isActive) {
             delay(POLL_MS)
-            refresh()
+            refreshLight()
         }
     }
 
-    return remember { VpnStatusState(status, logs, refresh) }
+    return remember { VpnStatusState(status, logs, apps, domainRules, refresh) }
 }
 
 private const val POLL_MS = 5000L

@@ -1,5 +1,6 @@
 package com.example
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -151,6 +152,12 @@ private fun VpnActivatorScreen() {
 
     var logFilter by remember { mutableStateOf(LogFilter.ALL) }
     val logs by statusState.logs
+    val apps by statusState.apps
+    val domainRules by statusState.domainRules
+    var viewTab by rememberSaveable { mutableStateOf(ViewTab.OVERVIEW) }
+    var appTab by rememberSaveable { mutableStateOf(AppListTab.ALL) }
+    var appQuery by rememberSaveable { mutableStateOf("") }
+    var showSystemApps by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { innerPadding ->
         Box(
@@ -166,7 +173,16 @@ private fun VpnActivatorScreen() {
             ) {
                 item(key = "toggle") { VpnToggleCard(vpnActive, vpnStatus.lastError, accentColor, toggleVpn) }
                 item(key = "network") { NetworkCard(vpnStatus.network) }
-                connectionLogSection(logs, logFilter) { logFilter = it }
+                item(key = "tabs") { ViewTabsRow(viewTab) { viewTab = it } }
+                when (viewTab) {
+                    ViewTab.OVERVIEW -> overviewSection(vpnStatus)
+                    ViewTab.APPS -> appsSection(
+                        apps, vpnStatus, appTab, { appTab = it }, appQuery, { appQuery = it }, showSystemApps, { showSystemApps = it }
+                    )
+                    ViewTab.DOMAINS -> domainsSection(domainRules, apps)
+                    ViewTab.LOGS -> connectionLogSection(logs, logFilter) { logFilter = it }
+                    ViewTab.SETTINGS -> settingsSection(vpnStatus)
+                }
             }
         }
     }
