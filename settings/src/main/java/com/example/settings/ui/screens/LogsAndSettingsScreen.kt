@@ -57,6 +57,7 @@ fun LogsAndSettingsScreen(
 ) {
     var showSettings by remember { mutableStateOf(false) }
     var logFilter by remember { mutableStateOf(LogFilter.ALL) }
+    var appFilter by remember { mutableStateOf<String?>(null) }
     var selectedEntry by remember { mutableStateOf<GroupedLogEntry?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -70,8 +71,9 @@ fun LogsAndSettingsScreen(
     ) { uri -> if (uri != null) onExportCaCert(uri) }
 
     val groupingMode = state.settings.logGroupingMode
-    val displayEntries = remember(state.logs, logFilter, groupingMode) {
-        LogGrouping.group(logFilter.apply(state.logs), groupingMode)
+    val logApps = remember(state.logs) { state.logs.distinctApps() }
+    val displayEntries = remember(state.logs, logFilter, appFilter, groupingMode) {
+        LogGrouping.group(logFilter.apply(state.logs.forApp(appFilter)), groupingMode)
     }
 
     Column(
@@ -109,6 +111,7 @@ fun LogsAndSettingsScreen(
                 )
             } else {
                 LogToolbar(logFilter, { logFilter = it }, onClearLogs)
+                AppLogFilterButton(logApps, appFilter) { appFilter = it }
                 LogGroupingSelector(groupingMode, onSetLogGroupingMode)
                 if (displayEntries.isEmpty()) {
                     EmptyLogs()

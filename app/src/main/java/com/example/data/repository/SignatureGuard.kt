@@ -88,24 +88,26 @@ class SignatureGuard(
 
             val appRules = dao.getAllAppRulesSync()
             val domainRules = dao.getAllDomainRulesSync()
-            val configuredPackages = HashSet<String>()
-            for (r in appRules) configuredPackages.add(r.packageName)
+            // Every installed app is tracked (not only those with rules), plus rule owners that are not installed now.
+            val tracked = LinkedHashSet<String>()
+            for (app in inventory.apps.value) tracked.add(app.packageName)
+            for (r in appRules) tracked.add(r.packageName)
             for (d in domainRules) {
                 val p = d.packageName
-                if (!p.isNullOrBlank()) configuredPackages.add(p)
+                if (!p.isNullOrBlank()) tracked.add(p)
             }
 
-            // Clean up orphan signatures for packages that no longer have any rules
+            // Orphans: no rules AND no longer installed.
             val allSigs = dao.getAllAppSignaturesSync()
             for (sig in allSigs) {
-                if (sig.packageName !in configuredPackages) {
+                if (sig.packageName !in tracked && lastUpdateOf(sig.packageName) == null) {
                     dao.deleteAppSignature(sig.packageName)
                     recordedSignaturesMap.remove(sig.packageName)
                     stamps.remove(sig.packageName)
                 }
             }
 
-            for (pkg in configuredPackages) {
+            for (pkg in tracked) {
                 // Sweeps skip packages that were not updated since their last check; real changes arrive as events.
                 reconcilePackageSignatureLocked(pkg, recordMissing, appRules, domainRules, settings, useStamp = !force)
             }
@@ -136,16 +138,18 @@ class SignatureGuard(
         if (packageName == context.packageName || packageName.startsWith("uid:")) {
             return SignatureCheckOutcome.SKIPPED
         }
-        val hasRules = allAppRules.any { it.packageName == packageName } ||
-            allDomainRules.any { it.packageName == packageName }
-        if (!hasRules) {
-            dao.deleteAppSignature(packageName)
-            recordedSignaturesMap.remove(packageName)
-            stamps.remove(packageName)
+        val lastUpdate = lastUpdateOf(packageName)
+        if (lastUpdate == null) {
+            // Not installed. Rule owners keep their stored signature (reinstall check); others are forgotten.
+            val hasRules = allAppRules.any { it.packageName == packageName } ||
+                allDomainRules.any { it.packageName == packageName }
+            if (!hasRules) {
+                dao.deleteAppSignature(packageName)
+                recordedSignaturesMap.remove(packageName)
+                stamps.remove(packageName)
+            }
             return SignatureCheckOutcome.SKIPPED
         }
-
-        val lastUpdate = lastUpdateOf(packageName)
         if (useStamp && recordedSignaturesMap.containsKey(packageName) &&
             !SignatureCheckGate.needsCheck(stamps.get(packageName), lastUpdate)
         ) {
@@ -237,7 +241,8 @@ class SignatureGuard(
         if (packageName.startsWith("uid:")) return
         val hasAppRule = dao.getAllAppRulesSync().any { it.packageName == packageName }
         val hasDomainRule = dao.getAllDomainRulesSync().any { it.packageName == packageName }
-        if (!hasAppRule && !hasDomainRule) {
+        // Installed apps keep their recorded signature even without rules; only uninstalled ones are dropped.
+        if (!hasAppRule && !hasDomainRule && lastUpdateOf(packageName) == null) {
             dao.deleteAppSignature(packageName)
             recordedSignaturesMap.remove(packageName)
             stamps.remove(packageName)

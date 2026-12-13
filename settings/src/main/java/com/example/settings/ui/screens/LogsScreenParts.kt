@@ -21,6 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +72,26 @@ internal enum class LogFilter {
     }
 }
 
+/** An app that appears in the log, for the per-app filter. */
+internal data class LogApp(val packageName: String, val label: String)
+
+/** Distinct apps present in [this], most frequent first, so the busiest ones are on top of the picker. */
+internal fun List<ConnectionLogEntity>.distinctApps(): List<LogApp> {
+    val counts = HashMap<String, Int>()
+    val labels = HashMap<String, String>()
+    for (log in this) {
+        counts[log.packageName] = (counts[log.packageName] ?: 0) + 1
+        if (log.packageName !in labels) labels[log.packageName] = log.appLabel.ifBlank { log.packageName }
+    }
+    return counts.entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { labels[it.key]!!.lowercase() })
+        .map { LogApp(it.key, labels[it.key]!!) }
+}
+
+/** Keeps only [packageName]'s rows; null means every app. */
+internal fun List<ConnectionLogEntity>.forApp(packageName: String?): List<ConnectionLogEntity> =
+    if (packageName == null) this else filter { it.packageName == packageName }
+
 /** Human description of what each grouping mode does, shown under the mode chips. */
 internal fun LogGroupingMode.hebrewDescription(): String = when (this) {
     LogGroupingMode.FLEXIBLE -> "קיבוץ גמיש: מאחד תתי־דומיינים תחת דומיין בסיס אחד (למשל A.H.S תחת H.S)"
@@ -98,6 +122,45 @@ private fun RowScope.SubTab(text: String, tag: String, active: Boolean, onClick:
             .testTag(tag)
     ) {
         Text(text, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+    }
+}
+
+@Composable
+internal fun AppLogFilterButton(
+    apps: List<LogApp>,
+    selectedPackage: String?,
+    onSelect: (String?) -> Unit
+) {
+    var open by remember { mutableStateOf(false) }
+    val selected = apps.firstOrNull { it.packageName == selectedPackage }
+    Box {
+        FilterChip(
+            selected = selectedPackage != null,
+            onClick = { open = true },
+            label = {
+                Text(
+                    text = selected?.label ?: selectedPackage ?: "כל האפליקציות",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 200.dp)
+                )
+            },
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("log_app_filter")
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.heightIn(max = 420.dp)) {
+            DropdownMenuItem(
+                text = { Text("כל האפליקציות", fontWeight = FontWeight.Bold) },
+                onClick = { open = false; onSelect(null) },
+                modifier = Modifier.testTag("log_app_filter_all")
+            )
+            apps.forEach { app ->
+                DropdownMenuItem(
+                    text = { Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    onClick = { open = false; onSelect(app.packageName) },
+                    modifier = Modifier.testTag("log_app_filter_${app.packageName}")
+                )
+            }
+        }
     }
 }
 

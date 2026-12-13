@@ -16,11 +16,24 @@ import kotlinx.coroutines.launch
 /** Watchdog alarms that bring the VPN back if the process is killed while it should be running. */
 object VpnRevival {
     private const val REQUEST_CODE = 4401
+    private const val BACKUP_REQUEST_CODE = 4402
 
     fun schedule(context: Context, delayMs: Long) {
         runCatching {
             val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            alarms.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pendingIntent(context))
+            alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pendingIntent(context))
+        }
+    }
+
+    /** Second, later watchdog (separate request code) in case the first start was refused or lost. */
+    fun scheduleBackup(context: Context, delayMs: Long) {
+        runCatching {
+            val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            alarms.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + delayMs,
+                pendingIntent(context, BACKUP_REQUEST_CODE)
+            )
         }
     }
 
@@ -28,12 +41,13 @@ object VpnRevival {
         runCatching {
             val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             alarms.cancel(pendingIntent(context))
+            alarms.cancel(pendingIntent(context, BACKUP_REQUEST_CODE))
         }
     }
 
-    private fun pendingIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
+    private fun pendingIntent(context: Context, code: Int = REQUEST_CODE): PendingIntent = PendingIntent.getBroadcast(
         context,
-        REQUEST_CODE,
+        code,
         Intent(context, VpnReviveReceiver::class.java).apply { action = FirewallVpnService.ACTION_REVIVE },
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
@@ -59,7 +73,9 @@ class VpnReviveReceiver : BroadcastReceiver() {
             async {
                 val desired = app.container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
                 if (desired && !FirewallVpnService.isEngineActive() && VpnService.prepare(context) == null) {
-                    FirewallVpnService.startService(context, FirewallVpnService.ACTION_REVIVE)
+                    // Background starts can be refused (ForegroundServiceStartNotAllowed): try again shortly.
+                    runCatching { FirewallVpnService.startService(context, FirewallVpnService.ACTION_REVIVE) }
+                        .onFailure { schedule(context, delayMs = 5_000L) }
                 }
             }
         }

@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
@@ -63,9 +64,8 @@ class FirewallVpnService : VpnService() {
         val reviveOrSticky = intent == null || intent.action == ACTION_REVIVE
         if (reviveOrSticky) {
             serviceScope.launch {
-                val desired = runCatching {
-                    container.settingsRepository.settingsFlow.first().vpnDesiredEnabled
-                }.getOrDefault(false)
+                // A failed read right after a process restart must never be taken as "the user turned it off".
+                val desired = readDesiredWithRetry()
                 when {
                     !desired -> stopVpn(userRequested = false)
                     !engineIsUp -> startVpn(isAlwaysOn = true)
@@ -93,10 +93,21 @@ class FirewallVpnService : VpnService() {
         if (fd == null) {
             isEngineRunningFlag = false
             publish(VpnStats(isRunning = false, lastError = establishError ?: "לא אושרה הרשאת VPN"))
+            // Often transient right after a process kill (old TUN still closing): retry before giving up.
+            if (establishAttempts++ < MAX_ESTABLISH_RETRIES) {
+                VpnRevival.schedule(this, delayMs = 3_000L * establishAttempts)
+                serviceScope.launch {
+                    delay(2_000L * establishAttempts)
+                    if (!engineIsUp && readDesiredWithRetry()) startVpn(isAlwaysOn)
+                }
+                return
+            }
+            establishAttempts = 0
             stopSelf()
             return
         }
 
+        establishAttempts = 0
         tunInterface = fd
         isEngineRunningFlag = true
         val engine = TunSessionEngine(
@@ -158,6 +169,18 @@ class FirewallVpnService : VpnService() {
         }
     }
 
+    private var establishAttempts = 0
+
+    /** Reads the "user wants the VPN on" flag; on repeated failure assumes true so the VPN stays up. */
+    private suspend fun readDesiredWithRetry(): Boolean {
+        repeat(3) {
+            runCatching { container.settingsRepository.settingsFlow.first().vpnDesiredEnabled }
+                .onSuccess { return it }
+            delay(500L)
+        }
+        return true
+    }
+
     private fun stopVpn(userRequested: Boolean) {
         isEngineRunningFlag = false
         VpnRevival.cancel(this)
@@ -187,6 +210,7 @@ class FirewallVpnService : VpnService() {
         if (engineIsUp) {
             VpnNotification.startForeground(this)
             VpnRevival.schedule(this, delayMs = 800L)
+            VpnRevival.scheduleBackup(this, delayMs = 15_000L)
         }
     }
 
@@ -217,6 +241,7 @@ class FirewallVpnService : VpnService() {
         const val ACTION_REVIVE = "com.example.vpn.ACTION_REVIVE"
         const val EXTRA_EXPLICIT_START = "extra_explicit_start"
         private const val TUN_MTU = 1500
+        private const val MAX_ESTABLISH_RETRIES = 4
 
         @Volatile
         private var isEngineRunningFlag: Boolean = false
