@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import com.example.settings.model.ConnectionIdentity
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.AppRuleEntity
 import com.example.settings.model.AppSignatureInfo
@@ -330,6 +331,32 @@ class RemoteFirewallClient(private val context: Context) {
             netfreeAction?.let { putString(FirewallIpcContract.KEY_NETFREE_ACTION, it.name) }
             etrogAction?.let { putString(FirewallIpcContract.KEY_ETROG_ACTION, it.name) }
             domainFilterMode?.let { putString(FirewallIpcContract.KEY_DOMAIN_FILTER_MODE, it.name) }
+        }
+    }
+
+    suspend fun setAllowedConnections(keys: Set<String>) {
+        command(FirewallIpcContract.METHOD_SET_ALLOWED_CONNECTIONS, Table.STATUS) {
+            putString(FirewallIpcContract.KEY_CONNECTIONS, ConnectionIdentity.encodeSet(keys))
+        }
+    }
+
+    suspend fun setAppAllowedConnections(packageName: String, keys: Set<String>) {
+        command(FirewallIpcContract.METHOD_SET_APP_ALLOWED_CONNECTIONS, Table.STATUS) {
+            putString(FirewallIpcContract.KEY_PACKAGE_NAME, packageName)
+            putString(FirewallIpcContract.KEY_CONNECTIONS, ConnectionIdentity.encodeSet(keys))
+        }
+    }
+
+    suspend fun addKnownConnection(key: String, label: String) {
+        command(FirewallIpcContract.METHOD_ADD_KNOWN_CONNECTION, Table.STATUS) {
+            putString(FirewallIpcContract.KEY_CONNECTION_KEY, key)
+            putString(FirewallIpcContract.KEY_CONNECTION_LABEL, label)
+        }
+    }
+
+    suspend fun forgetConnection(key: String) {
+        command(FirewallIpcContract.METHOD_FORGET_CONNECTION, Table.STATUS) {
+            putString(FirewallIpcContract.KEY_CONNECTION_KEY, key)
         }
     }
 

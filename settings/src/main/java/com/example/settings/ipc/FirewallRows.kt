@@ -1,5 +1,6 @@
 package com.example.settings.ipc
 
+import com.example.settings.model.ConnectionIdentity
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.AppRuleEntity
 import com.example.settings.model.AppSignatureInfo
@@ -43,7 +44,9 @@ internal object FirewallRows {
         isManualProviderOverride = r.bool("net_manual_override"),
         netfreeCertInstalled = r.bool("net_nf_cert"),
         etrogCertInstalled = r.bool("net_etrog_cert"),
-        localCaInstalled = r.bool("net_local_ca_installed")
+        localCaInstalled = r.bool("net_local_ca_installed"),
+        connectionKey = r.string("net_connection_key").orEmpty(),
+        connectionLabel = r.string("net_connection_label").orEmpty()
     )
 
     fun settings(r: RowReader) = FirewallSettings(
@@ -62,7 +65,10 @@ internal object FirewallRows {
         manualProviderOverride = r.string("set_manual_provider")
             ?.takeIf { it.isNotBlank() }
             ?.let { raw -> runCatching { enumValueOf<FilterProvider>(raw) }.getOrDefault(FilterProvider.UNKNOWN) },
-        advancedSignatureProtection = r.bool("set_advanced_sig_protection")
+        advancedSignatureProtection = r.bool("set_advanced_sig_protection"),
+        allowedConnections = ConnectionIdentity.decodeSet(r.string("set_allowed_connections")),
+        appAllowedConnections = ConnectionIdentity.decodeAppMap(r.string("set_app_allowed_connections")),
+        knownConnections = ConnectionIdentity.decodeKnown(r.string("set_known_connections"))
     )
 
     fun installedApp(r: RowReader) = InstalledAppInfo(

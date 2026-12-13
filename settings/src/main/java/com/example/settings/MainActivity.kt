@@ -60,6 +60,7 @@ import com.example.settings.ui.SettingsViewModel
 import com.example.settings.ui.screens.AppsScreen
 import com.example.settings.ui.screens.DashboardScreen
 import com.example.settings.ui.screens.DomainsScreen
+import com.example.settings.ui.screens.ConnectionActions
 import com.example.settings.ui.screens.LogsAndSettingsScreen
 import com.example.settings.ui.theme.NetWallTheme
 
@@ -135,6 +136,15 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
     val openBatterySettings: () -> Unit = { SystemIntents.openBatterySettings(context) }
     val installCaCert: () -> Unit = {
         viewModel.fetchCaCertForInstall { der -> SystemIntents.installCaCertificate(context, der) }
+    }
+
+    val connectionActions = remember(viewModel) {
+        ConnectionActions(
+            setGlobal = viewModel::setAllowedConnections,
+            setForApp = viewModel::setAppAllowedConnections,
+            addWifi = viewModel::addWifiConnection,
+            forget = viewModel::forgetConnection
+        )
     }
 
     val navigateTo: (String) -> Unit = { route ->
@@ -220,7 +230,8 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onSetManualProvider = viewModel::setManualProviderOverride,
                             onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection,
                             isRefreshingSignatures = isRefreshingSignatures,
-                            onRefreshSignatures = viewModel::refreshSignatures
+                            onRefreshSignatures = viewModel::refreshSignatures,
+                            connectionActions = connectionActions
                         )
                     }
                     composable(ROUTE_APPS) {
@@ -238,7 +249,8 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onDeleteDomainRule = viewModel::deleteDomainRule,
                             onToggleShowSystemApps = viewModel::setShowSystemApps,
                             onApplyActionToAllSystemApps = viewModel::applyActionToAllSystemApps,
-                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault
+                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault,
+                            connectionActions = connectionActions
                         )
                     }
                     composable(ROUTE_DOMAINS) {

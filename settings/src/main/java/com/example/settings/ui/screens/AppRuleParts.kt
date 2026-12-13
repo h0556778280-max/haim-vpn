@@ -176,6 +176,7 @@ internal fun AppRuleDetailSheet(
     appDomainRules: List<DomainRuleEntity>,
     onDismiss: () -> Unit,
     onResetToDefault: () -> Unit,
+    connectionsContent: @Composable () -> Unit,
     onUpdateRule: (
         defaultAction: AppRuleAction?,
         wifiAction: AppRuleAction?,
@@ -220,6 +221,8 @@ internal fun AppRuleDetailSheet(
                 }
             )
             TransportConditions(rule, onUpdateRule)
+            HorizontalDivider()
+            connectionsContent()
             HorizontalDivider()
             DomainFilterModeSelector(rule.domainFilterMode) { onUpdateRule(null, null, null, null, null, it) }
             PerAppDomainEditor(item.app.label, onAddDomain)

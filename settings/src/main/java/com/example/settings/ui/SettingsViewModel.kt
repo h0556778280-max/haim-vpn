@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.settings.ipc.RemoteFirewallClient
+import com.example.settings.model.ConnectionIdentity
 import com.example.settings.model.AppRuleAction
 import com.example.settings.model.AppRuleEntity
 import com.example.settings.model.AppSignatureInfo
@@ -208,6 +209,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun applyActionToAllSystemApps(action: AppRuleAction) = command { it.applyActionToAllSystemApps(action) }
+
+    // --- "Browse only through these connections" ---------------------------------------------------------
+    fun setAllowedConnections(keys: Set<String>) = command { it.setAllowedConnections(keys) }
+
+    fun setAppAllowedConnections(packageName: String, keys: Set<String>) =
+        command { it.setAppAllowedConnections(packageName, keys) }
+
+    /** Adds a Wi-Fi network by name to the choices and selects it in the list that asked. */
+    fun addWifiConnection(name: String): String? {
+        val key = ConnectionIdentity.wifiKey(name) ?: return null
+        command { it.addKnownConnection(key, ConnectionIdentity.fallbackLabel(key)) }
+        return key
+    }
+
+    fun forgetConnection(key: String) = command { it.forgetConnection(key) }
 
     fun resetAppToDefault(packageName: String) =
         command { it.resetAppToDefault(packageName) }

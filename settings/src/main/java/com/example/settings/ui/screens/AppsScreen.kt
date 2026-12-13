@@ -52,6 +52,7 @@ fun AppsScreen(
     onToggleShowSystemApps: (Boolean) -> Unit,
     onApplyActionToAllSystemApps: (AppRuleAction) -> Unit,
     onResetSystemAppsToDefault: (AppRuleAction) -> Unit,
+    connectionActions: ConnectionActions,
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -124,6 +125,7 @@ fun AppsScreen(
             appDomainRules = state.domainRules.filter { it.packageName == pkg },
             onDismiss = { editingAppPkg = null },
             onResetToDefault = { onResetAppToDefault(pkg) },
+            connectionsContent = { AppAllowedConnections(pkg, state, connectionActions) },
             onUpdateRule = { def, wifi, cell, nf, et, mode ->
                 onUpdateAppRuleFields(pkg, def, wifi, cell, nf, et, mode)
             },
