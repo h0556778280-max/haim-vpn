@@ -29,6 +29,8 @@ internal object FirewallRows {
         allowedPackets = r.long("allowed_packets"),
         blockedPackets = r.long("blocked_packets"),
         bytesForwarded = r.long("bytes_forwarded"),
+        engineLoadPercent = r.int("engine_load"),
+        engineLoadPeakPercent = r.int("engine_load_peak"),
         lastError = r.string("last_error")
     )
 

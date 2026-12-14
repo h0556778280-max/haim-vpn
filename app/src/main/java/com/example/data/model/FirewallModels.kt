@@ -84,5 +84,9 @@ data class VpnStats(
     val allowedPackets: Long = 0L,
     val blockedPackets: Long = 0L,
     val bytesForwarded: Long = 0L,
+    /** Share of time the engine's selector thread was busy in the last window, 0..100. */
+    val engineLoadPercent: Int = 0,
+    /** Highest load among the recent windows (about the last 15 seconds). */
+    val engineLoadPeakPercent: Int = 0,
     val lastError: String? = null
 )

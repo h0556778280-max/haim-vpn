@@ -109,6 +109,8 @@ internal object ProviderTables {
         "allowed_packets" from { it.stats.allowedPackets }
         "blocked_packets" from { it.stats.blockedPackets }
         "bytes_forwarded" from { it.stats.bytesForwarded }
+        "engine_load" from { it.stats.engineLoadPercent }
+        "engine_load_peak" from { it.stats.engineLoadPeakPercent }
         "last_error" from { it.stats.lastError }
         "net_transport" from { it.net.transport.name }
         "net_provider" from { it.net.provider.name }

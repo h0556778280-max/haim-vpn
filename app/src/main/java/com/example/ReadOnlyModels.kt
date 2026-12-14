@@ -16,6 +16,8 @@ data class UiStats(
     val allowedPackets: Long = 0,
     val blockedPackets: Long = 0,
     val bytesForwarded: Long = 0,
+    val engineLoad: Int = 0,
+    val engineLoadPeak: Int = 0,
     val alwaysOn: Boolean = false
 )
 

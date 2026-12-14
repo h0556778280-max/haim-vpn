@@ -168,6 +168,7 @@ private fun VpnStatusHeader(vpnActive: Boolean, accentColor: Color, alwaysOn: Bo
 @Composable
 private fun VpnStatsStrip(state: FirewallUiState) {
     val stats = state.vpnStats
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -180,6 +181,14 @@ private fun VpnStatsStrip(state: FirewallUiState) {
         MiniStat("הותר", "${stats.allowedPackets}", MaterialTheme.colorScheme.primary)
         MiniStat("נחסם", "${stats.blockedPackets}", MaterialTheme.colorScheme.error)
         MiniStat("נפח", formatBytesCompact(stats.bytesForwarded))
+    }
+    Text(
+        text = "עומס על חוט המנוע: ${stats.engineLoadPercent}% (שיא ${stats.engineLoadPeakPercent}%)",
+        style = MaterialTheme.typography.labelMedium,
+        color = if (stats.engineLoadPeakPercent >= 90) MaterialTheme.colorScheme.error
+        else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.testTag("engine_load_text")
+    )
     }
 }
 

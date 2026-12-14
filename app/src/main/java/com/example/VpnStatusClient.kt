@@ -121,6 +121,8 @@ object VpnStatusClient {
                         allowedPackets = c.long("allowed_packets"),
                         blockedPackets = c.long("blocked_packets"),
                         bytesForwarded = c.long("bytes_forwarded"),
+                        engineLoad = c.int("engine_load"),
+                        engineLoadPeak = c.int("engine_load_peak"),
                         alwaysOn = c.int("vpn_always_on") == 1
                     ),
                     settings = UiSettings(

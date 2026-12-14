@@ -98,6 +98,7 @@ fun LazyListScope.overviewSection(status: VpnUiStatus) {
             InfoRow("מנות שהותרו", s.allowedPackets.toString())
             InfoRow("מנות שנחסמו", s.blockedPackets.toString())
             InfoRow("נפח שהועבר", ReadOnlyLabels.bytes(s.bytesForwarded))
+            InfoRow("עומס על חוט המנוע", ReadOnlyLabels.engineLoad(s.engineLoad, s.engineLoadPeak))
         }
     }
     item(key = "ov_policy") {

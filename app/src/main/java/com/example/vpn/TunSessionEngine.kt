@@ -261,6 +261,8 @@ class TunSessionEngine(
 
     private fun runSelectorLoop(selector: Selector) {
         val readBuf = ByteBuffer.allocateDirect(65536)
+        val loadMeter = LoadMeter()
+        var busySince = System.nanoTime()
         var lastReapMs = System.currentTimeMillis()
         var lastStatsPushMs = 0L
 
@@ -293,7 +295,11 @@ class TunSessionEngine(
 
                 // Wait until I/O or wakeup (5s max timeout for idle reaping when sessions exist)
                 val selectTimeout = if (tcp.size == 0 && udp.size == 0) 0L else 5000L
+                val selectStart = System.nanoTime()
+                loadMeter.addBusy(selectStart - busySince)
                 val readyCount = selector.select(selectTimeout)
+                busySince = System.nanoTime()
+                loadMeter.addIdle(busySince - selectStart)
 
                 if (!running.get()) break
 
@@ -318,6 +324,7 @@ class TunSessionEngine(
                 }
                 if (now - lastStatsPushMs >= 750L) {
                     lastStatsPushMs = now
+                    val load = loadMeter.roll()
                     _stats.value = VpnStats(
                         isRunning = true,
                         isAlwaysOnDetected = isAlwaysOn,
@@ -325,7 +332,9 @@ class TunSessionEngine(
                         activeUdpSessions = udp.size,
                         allowedPackets = counters.allowedPackets.get(),
                         blockedPackets = counters.blockedPackets.get(),
-                        bytesForwarded = counters.bytesForwarded.get()
+                        bytesForwarded = counters.bytesForwarded.get(),
+                        engineLoadPercent = load.percent,
+                        engineLoadPeakPercent = load.peakPercent
                     )
                 }
             }

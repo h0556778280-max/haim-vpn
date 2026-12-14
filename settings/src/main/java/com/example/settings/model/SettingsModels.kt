@@ -91,6 +91,8 @@ data class VpnStats(
     val allowedPackets: Long = 0L,
     val blockedPackets: Long = 0L,
     val bytesForwarded: Long = 0L,
+    val engineLoadPercent: Int = 0,
+    val engineLoadPeakPercent: Int = 0,
     val lastError: String? = null
 )
 

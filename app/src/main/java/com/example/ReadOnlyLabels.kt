@@ -58,6 +58,12 @@ object ReadOnlyLabels {
     /** Rule pattern with its path, as typed by the user. */
     fun pattern(pattern: String, path: String?) = if (!path.isNullOrBlank()) "$pattern$path" else pattern
 
+    /** "12% (שיא 40%)"; a peak near 100% means the engine thread is saturated. */
+    fun engineLoad(percent: Int, peakPercent: Int): String {
+        val base = "$percent% (שיא $peakPercent%)"
+        return if (peakPercent >= 90) "$base - עמוס" else base
+    }
+
     fun bytes(bytes: Long): String = when {
         bytes < 1024L -> "${bytes}B"
         bytes < 1024L * 1024L -> String.format(Locale.US, "%.1fKB", bytes / 1024.0)
