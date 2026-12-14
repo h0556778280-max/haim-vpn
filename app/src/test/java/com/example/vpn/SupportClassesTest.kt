@@ -55,6 +55,19 @@ class SupportClassesTest {
     }
 
     @Test
+    fun `logger buffer is bounded and frees room after a flush`() {
+        val l = ConnectionLogger(
+            settings = { FirewallSettings(loggingEnabled = true, logGroupingMode = LogGroupingMode.NONE) },
+            clock = { 1L },
+            maxBuffered = 10
+        )
+        repeat(25) { l.log() }
+        assertEquals(10, l.drain().size)
+        repeat(3) { l.log() }
+        assertEquals(3, l.drain().size)
+    }
+
+    @Test
     fun `logger records nothing when logging is disabled`() {
         val l = logger(FirewallSettings(loggingEnabled = false)) { 1L }
         l.log()
