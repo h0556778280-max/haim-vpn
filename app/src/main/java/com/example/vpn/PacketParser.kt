@@ -81,8 +81,8 @@ object PacketParser {
         )
     }
 
-    private const val IPV6_HEADER_LEN = 40
-    private const val MAX_IPV6_EXTENSION_HEADERS = 8
+    internal const val IPV6_HEADER_LEN = 40
+    internal const val MAX_IPV6_EXTENSION_HEADERS = 8
 
     private fun parseIpv6(data: ByteArray, length: Int): ParsedPacket? {
         if (length < IPV6_HEADER_LEN) return null
@@ -105,8 +105,7 @@ object PacketParser {
                     if ((fragmentField and 0xFFF9) != 0) return null
                     8
                 }
-                IPV6_AUTH -> ((data[offset + 1].toInt() and 0xFF) + 2) * 4
-                else -> ((data[offset + 1].toInt() and 0xFF) + 1) * 8
+                else -> ipv6ExtensionLength(nextHeader, data, offset)
             }
             nextHeader = data[offset].toInt() and 0xFF
             offset += headerLen
@@ -124,13 +123,19 @@ object PacketParser {
         )
     }
 
-    private const val IPV6_HOP_BY_HOP = 0
-    private const val IPV6_ROUTING = 43
-    private const val IPV6_FRAGMENT = 44
-    private const val IPV6_AUTH = 51
-    private const val IPV6_DEST_OPTIONS = 60
+    internal const val IPV6_HOP_BY_HOP = 0
+    internal const val IPV6_ROUTING = 43
+    internal const val IPV6_FRAGMENT = 44
+    internal const val IPV6_AUTH = 51
+    internal const val IPV6_DEST_OPTIONS = 60
 
-    private fun Int.isIpv6ExtensionHeader() =
+    /** Byte length of a non-fragment IPv6 extension header of [type] starting at [offset]. */
+    internal fun ipv6ExtensionLength(type: Int, data: ByteArray, offset: Int): Int {
+        val field = data[offset + 1].toInt() and 0xFF
+        return if (type == IPV6_AUTH) (field + 2) * 4 else (field + 1) * 8
+    }
+
+    internal fun Int.isIpv6ExtensionHeader() =
         this == IPV6_HOP_BY_HOP || this == IPV6_ROUTING || this == IPV6_FRAGMENT ||
             this == IPV6_AUTH || this == IPV6_DEST_OPTIONS
 

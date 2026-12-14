@@ -130,6 +130,77 @@ class FragmentAndExtensionHeaderTest {
         assertEquals(20, parsed.payloadLength)
     }
 
+    /** Builds IPv6 fragments of a UDP datagram: hop-by-hop header + fragment header + piece of the transport part. */
+    private fun v6Fragments(sizes: List<Int>, id: Int): List<ByteArray> {
+        val plain = PacketParser.buildUdpPacket(6, src6, dst6, 4000, 53, payload(100))
+        val transport = plain.copyOfRange(40, plain.size) // 108 bytes
+        var offset = 0
+        return sizes.mapIndexed { index, size ->
+            val hopByHop = ByteArray(8).also { it[0] = 44; it[1] = 0 } // next = fragment header
+            val frag = ByteArray(8)
+            frag[0] = PacketParser.PROTO_UDP.toByte()
+            val more = if (index < sizes.lastIndex) 1 else 0
+            PacketParser.writeU16(frag, 2, (offset / 8 shl 3) or more)
+            PacketParser.writeU32(frag, 4, id.toLong())
+            val out = ByteArray(40 + 8 + 8 + size)
+            System.arraycopy(plain, 0, out, 0, 40)
+            out[6] = 0 // hop-by-hop first
+            System.arraycopy(hopByHop, 0, out, 40, 8)
+            System.arraycopy(frag, 0, out, 48, 8)
+            System.arraycopy(transport, offset, out, 56, size)
+            PacketParser.writeU16(out, 4, 16 + size)
+            offset += size
+            out
+        }
+    }
+
+    @Test
+    fun `ipv6 fragments in any order reassemble and parse`() {
+        val parts = v6Fragments(listOf(48, 40, 20), id = 77)
+        for (order in listOf(listOf(0, 1, 2), listOf(2, 0, 1), listOf(1, 2, 0))) {
+            val r = Ipv6Reassembler()
+            var result: ByteArray? = null
+            order.forEach { assertTrue(Ipv6Reassembler.isFragment(parts[it], parts[it].size)); result = r.offer(parts[it], parts[it].size) ?: result }
+            val out = result!!
+            val parsed = PacketParser.parse(out, out.size)
+            assertNotNull(parsed)
+            assertEquals(4000, parsed!!.srcPort)
+            assertEquals(100, parsed.payloadLength)
+            assertArrayEquals(payload(100), out.copyOfRange(parsed.payloadOffset, parsed.payloadOffset + 100))
+        }
+    }
+
+    @Test
+    fun `ipv6 overlap expiry and mixed ids never complete`() {
+        val a = v6Fragments(listOf(48, 40, 20), id = 1)
+        val b = v6Fragments(listOf(48, 40, 20), id = 2)
+        val r = Ipv6Reassembler()
+        assertNull(r.offer(a[0], a[0].size))
+        assertNull(r.offer(b[1], b[1].size))
+        assertNull(r.offer(a[2], a[2].size))
+
+        val overlap = Ipv6Reassembler()
+        assertNull(overlap.offer(a[0], a[0].size))
+        assertNull(overlap.offer(a[0], a[0].size))
+        assertNull(overlap.offer(a[1], a[1].size))
+        assertNull(overlap.offer(a[2], a[2].size))
+
+        var now = 0L
+        val expiring = Ipv6Reassembler(clock = { now })
+        assertNull(expiring.offer(a[0], a[0].size))
+        now += 6_000
+        assertNull(expiring.offer(a[1], a[1].size))
+        assertNull(expiring.offer(a[2], a[2].size))
+    }
+
+    @Test
+    fun `atomic and plain ipv6 packets are not treated as fragments`() {
+        val atomic = v6WithExtensions(44)
+        assertFalse(Ipv6Reassembler.isFragment(atomic, atomic.size))
+        val plain = PacketParser.buildUdpPacket(6, src6, dst6, 1, 2, payload(5))
+        assertFalse(Ipv6Reassembler.isFragment(plain, plain.size))
+    }
+
     @Test
     fun `ipv6 real fragment header is rejected but an atomic one is accepted`() {
         val atomic = v6WithExtensions(44)

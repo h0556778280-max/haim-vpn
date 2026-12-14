@@ -226,6 +226,7 @@ class TunSessionEngine(
     private fun runTunReaderLoop() {
         val readBuffer = ByteArray(32768)
         val reassembler = Ipv4Reassembler()
+        val reassembler6 = Ipv6Reassembler()
         while (running.get()) {
             val len = try {
                 tunInput.read(readBuffer)
@@ -236,10 +237,10 @@ class TunSessionEngine(
             if (len == 0) continue
 
             // Fragments are put back together first; a whole datagram is a fresh array we already own.
-            val whole = if (Ipv4Reassembler.isFragment(readBuffer, len)) {
-                reassembler.offer(readBuffer, len) ?: continue
-            } else {
-                null
+            val whole = when {
+                Ipv4Reassembler.isFragment(readBuffer, len) -> reassembler.offer(readBuffer, len) ?: continue
+                Ipv6Reassembler.isFragment(readBuffer, len) -> reassembler6.offer(readBuffer, len) ?: continue
+                else -> null
             }
             val parsed = if (whole != null) PacketParser.parse(whole, whole.size) else PacketParser.parse(readBuffer, len)
             if (parsed == null) continue
