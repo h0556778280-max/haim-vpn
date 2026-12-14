@@ -116,6 +116,16 @@ class TunSessionEngine(
         log = ::recordLog
     )
 
+    private val icmp = IcmpRelay(
+        repository = repository,
+        networkDetector = networkDetector,
+        protect = { vpnService.protect(it) },
+        tun = tunWriter,
+        dnsCache = ipToDomainCache,
+        counters = counters,
+        log = ::recordLog
+    )
+
     private sealed interface EngineCommand {
         data class HandlePacket(val packet: PacketParser.ParsedPacket, val rawData: ByteArray, val rawLen: Int) : EngineCommand
         /** A worker finished looking up the owner of a new flow; its held packets can now be handled without blocking. */
@@ -211,6 +221,7 @@ class TunSessionEngine(
         commandQueue.offer(EngineCommand.Stop)
         selectorRef.get()?.wakeup()
         resolverPool.shutdownNow()
+        icmp.shutdown()
         runCatching { httpsPathProxy?.stop() }
         httpsPathProxy = null
         runCatching { tunFd.close() }
@@ -351,6 +362,7 @@ class TunSessionEngine(
         when (cmd.packet.protocol) {
             PacketParser.PROTO_TCP -> tcp.handleOutbound(cmd.packet, cmd.rawData, selector)
             PacketParser.PROTO_UDP -> udp.handleOutbound(cmd.packet, cmd.rawData, selector)
+            PacketParser.PROTO_ICMP, PacketParser.PROTO_ICMPV6 -> icmp.handleEchoRequest(cmd.packet, cmd.rawData)
         }
     }
 

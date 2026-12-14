@@ -20,6 +20,12 @@ object PacketParser {
     const val TCP_PSH = 0x08
     const val TCP_ACK = 0x10
 
+    internal const val ICMP_ECHO_HEADER_LEN = 8
+    internal const val ICMP4_ECHO_REQUEST = 8
+    internal const val ICMP4_ECHO_REPLY = 0
+    internal const val ICMP6_ECHO_REQUEST = 128
+    internal const val ICMP6_ECHO_REPLY = 129
+
     /** [ParsedPacket.windowScale] when the segment carried no window-scale option. */
     const val NO_WINDOW_SCALE = -1
     private const val MAX_WINDOW_SHIFT = 14
@@ -202,6 +208,28 @@ object PacketParser {
                     tcpWindow = 0,
                     payloadOffset = payloadOffset,
                     payloadLength = payloadLength
+                )
+            }
+            PROTO_ICMP, PROTO_ICMPV6 -> {
+                // Only echo requests (ping) are relayed; every other ICMP message is ignored.
+                val expected = if (ipVersion == 4) PROTO_ICMP else PROTO_ICMPV6
+                if (protocol != expected || packetLength < transportOffset + ICMP_ECHO_HEADER_LEN) return null
+                val type = data[transportOffset].toInt() and 0xFF
+                val code = data[transportOffset + 1].toInt() and 0xFF
+                if (type != (if (ipVersion == 4) ICMP4_ECHO_REQUEST else ICMP6_ECHO_REQUEST) || code != 0) return null
+                ParsedPacket(
+                    ipVersion = ipVersion,
+                    protocol = protocol,
+                    srcIp = srcIp,
+                    dstIp = dstIp,
+                    srcPort = 0,
+                    dstPort = 0,
+                    tcpSeq = 0L,
+                    tcpAck = 0L,
+                    tcpFlags = 0,
+                    tcpWindow = 0,
+                    payloadOffset = transportOffset,
+                    payloadLength = packetLength - transportOffset
                 )
             }
             else -> null

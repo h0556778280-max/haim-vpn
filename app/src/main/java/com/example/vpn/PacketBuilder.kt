@@ -125,6 +125,29 @@ internal object PacketBuilder {
         return out
     }
 
+    /**
+     * Wraps an ICMP / ICMPv6 [message] (checksum field at bytes 2..3 left zero) into an IP packet and fills in
+     * the checksum: ICMPv4 covers the message only, ICMPv6 also covers the IPv6 pseudo-header.
+     */
+    fun buildIcmpPacket(ipVersion: Int, srcIp: ByteArray, dstIp: ByteArray, message: ByteArray): ByteArray {
+        val ipHeaderLen = if (ipVersion == 4) 20 else 40
+        val protocol = if (ipVersion == 4) PacketParser.PROTO_ICMP else PacketParser.PROTO_ICMPV6
+        val out = ByteArray(ipHeaderLen + message.size)
+        if (ipVersion == 4) {
+            writeIpv4Header(out, out.size, protocol, srcIp, dstIp)
+        } else {
+            writeIpv6Header(out, message.size, protocol, srcIp, dstIp)
+        }
+        System.arraycopy(message, 0, out, ipHeaderLen, message.size)
+        val checksum = if (ipVersion == 4) {
+            computeOnesComplementChecksum(out, ipHeaderLen, message.size, initialSum = 0)
+        } else {
+            computeTransportChecksum(6, protocol, srcIp, dstIp, out, ipHeaderLen, message.size)
+        }
+        writeU16(out, ipHeaderLen + 2, checksum)
+        return out
+    }
+
     private fun writeIpv4Header(
         out: ByteArray,
         totalLen: Int,
