@@ -28,25 +28,24 @@ data class EvaluationResult(
 )
 
 /**
- * Enabled domain rules of one owner (one app, or the global list), pre-sorted by kind once per snapshot so
- * the per-flow decision does no filtering.
+ * Enabled domain rules of one owner (one app, or the global list), sorted by kind and indexed once per
+ * snapshot so the per-flow decision does hash lookups instead of scanning.
  */
 class DomainRuleBuckets(rules: List<DomainRuleEntity>) {
-    val hostBlacklist = ArrayList<DomainRuleEntity>()
-    val pathBlacklist = ArrayList<DomainRuleEntity>()
-    val hostWhitelist = ArrayList<DomainRuleEntity>()
-    val pathWhitelist = ArrayList<DomainRuleEntity>()
+    val hostBlacklist: DomainRuleIndex
+    val pathBlacklist: DomainRuleIndex
+    val hostWhitelist: DomainRuleIndex
+    val pathWhitelist: DomainRuleIndex
 
     init {
-        for (r in rules) {
-            val isPath = !r.pathPattern.isNullOrBlank()
-            when {
-                r.listType == DomainListType.BLACKLIST && !isPath -> hostBlacklist.add(r)
-                r.listType == DomainListType.BLACKLIST -> pathBlacklist.add(r)
-                !isPath -> hostWhitelist.add(r)
-                else -> pathWhitelist.add(r)
-            }
-        }
+        val (blacklist, whitelist) = rules.partition { it.listType == DomainListType.BLACKLIST }
+        fun hasPath(rule: DomainRuleEntity) = !rule.pathPattern.isNullOrBlank()
+        val (blackPath, blackHost) = blacklist.partition(::hasPath)
+        val (whitePath, whiteHost) = whitelist.partition(::hasPath)
+        hostBlacklist = DomainRuleIndex(blackHost)
+        pathBlacklist = DomainRuleIndex(blackPath)
+        hostWhitelist = DomainRuleIndex(whiteHost)
+        pathWhitelist = DomainRuleIndex(whitePath)
     }
 
     companion object {
@@ -225,25 +224,22 @@ class RuleEvaluator(private val ownPackageName: String) {
         private val global: DomainRuleBuckets = snap.globalDomainRules
 
         private fun first(
-            pick: (DomainRuleBuckets) -> List<DomainRuleEntity>,
-            test: (DomainRuleEntity) -> Boolean
+            host: String,
+            pick: (DomainRuleBuckets) -> DomainRuleIndex,
+            accept: (DomainRuleEntity) -> Boolean
         ): DomainRuleEntity? {
-            for (r in pick(own)) if (scopeMatches(r.scope, net) && test(r)) return r
-            for (r in pick(global)) if (scopeMatches(r.scope, net) && test(r)) return r
-            return null
+            val inScope = { rule: DomainRuleEntity -> scopeMatches(rule.scope, net) && accept(rule) }
+            return pick(own).firstMatch(host, inScope) ?: pick(global).firstMatch(host, inScope)
         }
 
-        fun firstHostMatch(host: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
-            first(pick) { domainMatches(host, it.pattern, it.matchMode) }
+        fun firstHostMatch(host: String, pick: (DomainRuleBuckets) -> DomainRuleIndex) =
+            first(host, pick) { true }
 
-        fun anyHostMatch(host: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
+        fun anyHostMatch(host: String, pick: (DomainRuleBuckets) -> DomainRuleIndex) =
             firstHostMatch(host, pick) != null
 
-        fun firstPathMatch(host: String, path: String, pick: (DomainRuleBuckets) -> List<DomainRuleEntity>) =
-            first(pick) {
-                domainMatches(host, it.pattern, it.matchMode) &&
-                    pathMatches(path, it.pathPattern!!, it.includeSubpaths)
-            }
+        fun firstPathMatch(host: String, path: String, pick: (DomainRuleBuckets) -> DomainRuleIndex) =
+            first(host, pick) { pathMatches(path, it.pathPattern!!, it.includeSubpaths) }
     }
 
     private fun filterResult(verdict: FlowVerdict, reason: String) =
