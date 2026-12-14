@@ -1,15 +1,16 @@
 package com.example.data.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.data.model.ConditionScope
 import com.example.data.model.DomainListType
 import com.example.data.model.DomainMatchMode
 
-@Entity(tableName = "domain_rules")
+/** A domain (optionally with a path) rule. [packageName] null means it applies to every app. */
+@Entity(tableName = "domain_rules", indices = [Index("packageName")])
 data class DomainRuleEntity(
-    @PrimaryKey(autoGenerate = true)
-    val id: Long = 0L,
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val pattern: String,
     val pathPattern: String? = null,
     val includeSubpaths: Boolean = true,
