@@ -17,8 +17,14 @@ internal class TcpClientEndpoint(
     private val serverPort: Int,
     clientIsn: Long,
     serverIsn: Long,
-    initialClientWindow: Int
+    initialClientWindow: Int,
+    /** Window-scale shift from the client's SYN, or [PacketParser.NO_WINDOW_SCALE] if it offered none. */
+    clientWindowScale: Int = PacketParser.NO_WINDOW_SCALE
 ) {
+    /** Scaling is used only when both sides offered it (RFC 7323), so we answer in kind exactly when asked. */
+    val windowScaleNegotiated: Boolean = clientWindowScale >= 0
+    private val clientWindowShift: Int = clientWindowScale.coerceIn(0, 14)
+
     /** Next sequence number expected from the client (what we ACK). */
     var clientNextSeq: Long = TcpSeq.add(clientIsn, 1)
 
@@ -28,7 +34,7 @@ internal class TcpClientEndpoint(
     /** Highest ACK received from the client for our data. */
     var lastAckedByClient: Long = serverIsn
 
-    /** Last receive window advertised by the client. */
+    /** Last receive window advertised by the client, in bytes (already multiplied by its scale). */
     var clientWindow: Int = initialClientWindow
 
     /** Client bytes ACKed by us but not yet written upstream; shrinks the window we advertise. */
@@ -44,9 +50,12 @@ internal class TcpClientEndpoint(
 
     // ---- Receive side (client -> us) -------------------------------------------------------
 
-    /** Applies the ACK/window of an incoming segment. Returns true if the ACK pointer advanced. */
+    /**
+     * Applies the ACK/window of an incoming (non-SYN) segment; [window] is the raw 16-bit header field.
+     * Returns true if the ACK pointer advanced.
+     */
     fun onClientAck(ack: Long, window: Int): Boolean {
-        clientWindow = window
+        clientWindow = window shl clientWindowShift
         if (TcpSeq.isAfter(ack, lastAckedByClient)) {
             lastAckedByClient = ack
             return true
@@ -101,7 +110,13 @@ internal class TcpClientEndpoint(
     // ---- Packet builders (each advances state where the TCP rules say so) -------------------
 
     fun synAck(): ByteArray {
-        val pkt = build(PacketParser.TCP_SYN or PacketParser.TCP_ACK, window = MAX_RECV_WINDOW, mssOption = mss)
+        val pkt = build(
+            PacketParser.TCP_SYN or PacketParser.TCP_ACK,
+            window = MAX_RECV_WINDOW,
+            mssOption = mss,
+            // Shift 0: our own window stays 16-bit; the option only lets the client scale ITS window.
+            windowScaleOption = if (windowScaleNegotiated) 0 else null
+        )
         serverSeq = TcpSeq.add(serverSeq, 1)
         lastAckedByClient = serverSeq
         return pkt
@@ -148,7 +163,8 @@ internal class TcpClientEndpoint(
         payload: ByteArray? = null,
         payloadOffset: Int = 0,
         payloadLength: Int = 0,
-        mssOption: Int? = null
+        mssOption: Int? = null,
+        windowScaleOption: Int? = null
     ): ByteArray = PacketParser.buildTcpPacket(
         ipVersion = ipVersion,
         srcIp = serverIp,
@@ -162,11 +178,12 @@ internal class TcpClientEndpoint(
         payload = payload,
         payloadOffset = payloadOffset,
         payloadLength = payloadLength,
-        mssOption = mssOption
+        mssOption = mssOption,
+        windowScaleOption = windowScaleOption
     )
 
     companion object {
-        // No window scaling is negotiated with the local client, so 16 bits is the hard cap.
+        // Our own receive window is never scaled (we always advertise shift 0), so 16 bits is the cap.
         const val MAX_RECV_WINDOW = 65535
 
         /** RFC 793 reset for a segment that belongs to no known flow. */

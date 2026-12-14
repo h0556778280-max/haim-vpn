@@ -246,7 +246,8 @@ internal class TcpRelay(
                 serverPort = pkt.dstPort,
                 clientIsn = pkt.tcpSeq,
                 serverIsn = System.nanoTime() and 0x7FFFFFFFL,
-                initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384)
+                initialClientWindow = pkt.tcpWindow.coerceAtLeast(16384),
+                clientWindowScale = pkt.windowScale
             )
         )
         session.selectionKey = channel.register(selector, SelectionKey.OP_CONNECT, session)
@@ -519,7 +520,7 @@ internal class TcpRelay(
             pauseRead(session, sk)
             return
         }
-        // Read up to ~11 segments per wakeup (bounded by the client's free window) instead of one,
+        // Read up to ~45 segments per wakeup (bounded by the client's free window) instead of one,
         // cutting selector wakeups and syscalls by an order of magnitude on downloads.
         val want = minOf(readBuf.capacity().toLong(), session.ep.sendRoom()).toInt().coerceAtLeast(1)
         readBuf.clear()

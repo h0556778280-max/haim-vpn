@@ -252,7 +252,7 @@ class TunSessionEngine(
     private fun runTunWriterLoop() = tunWriter.run()
 
     private fun runSelectorLoop(selector: Selector) {
-        val readBuf = ByteBuffer.allocateDirect(16384)
+        val readBuf = ByteBuffer.allocateDirect(65536)
         var lastReapMs = System.currentTimeMillis()
         var lastStatsPushMs = 0L
 

@@ -20,6 +20,10 @@ object PacketParser {
     const val TCP_PSH = 0x08
     const val TCP_ACK = 0x10
 
+    /** [ParsedPacket.windowScale] when the segment carried no window-scale option. */
+    const val NO_WINDOW_SCALE = -1
+    private const val MAX_WINDOW_SHIFT = 14
+
     data class ParsedPacket(
         val ipVersion: Int,
         val protocol: Int,
@@ -32,7 +36,9 @@ object PacketParser {
         val tcpFlags: Int,
         val tcpWindow: Int,
         val payloadOffset: Int,
-        val payloadLength: Int
+        val payloadLength: Int,
+        /** Shift count from a SYN's window-scale option (RFC 7323), or [NO_WINDOW_SCALE]. */
+        val windowScale: Int = NO_WINDOW_SCALE
     ) {
         val srcAddress: InetAddress get() = InetAddress.getByAddress(srcIp)
         val dstAddress: InetAddress get() = InetAddress.getByAddress(dstIp)
@@ -128,7 +134,12 @@ object PacketParser {
                     tcpFlags = flags,
                     tcpWindow = window,
                     payloadOffset = payloadOffset,
-                    payloadLength = payloadLength
+                    payloadLength = payloadLength,
+                    windowScale = if ((flags and TCP_SYN) != 0) {
+                        readWindowScale(data, transportOffset + 20, transportOffset + dataOffset)
+                    } else {
+                        NO_WINDOW_SCALE
+                    }
                 )
             }
             PROTO_UDP -> {
@@ -158,6 +169,27 @@ object PacketParser {
         }
     }
 
+    /** Walks the TCP options in [from, end) looking for kind 3 (window scale). Malformed options yield none. */
+    internal fun readWindowScale(data: ByteArray, from: Int, end: Int): Int {
+        var i = from
+        while (i < end) {
+            when (val kind = data[i].toInt() and 0xFF) {
+                0 -> return NO_WINDOW_SCALE
+                1 -> i += 1
+                else -> {
+                    if (i + 1 >= end) return NO_WINDOW_SCALE
+                    val length = data[i + 1].toInt() and 0xFF
+                    if (length < 2 || i + length > end) return NO_WINDOW_SCALE
+                    if (kind == 3 && length == 3) {
+                        return minOf(data[i + 2].toInt() and 0xFF, MAX_WINDOW_SHIFT)
+                    }
+                    i += length
+                }
+            }
+        }
+        return NO_WINDOW_SCALE
+    }
+
     fun buildTcpPacket(
         ipVersion: Int,
         srcIp: ByteArray,
@@ -171,10 +203,11 @@ object PacketParser {
         payload: ByteArray? = null,
         payloadOffset: Int = 0,
         payloadLength: Int = 0,
-        mssOption: Int? = null
+        mssOption: Int? = null,
+        windowScaleOption: Int? = null
     ): ByteArray = PacketBuilder.buildTcpPacket(
         ipVersion, srcIp, dstIp, srcPort, dstPort, seq, ack, flags,
-        window, payload, payloadOffset, payloadLength, mssOption
+        window, payload, payloadOffset, payloadLength, mssOption, windowScaleOption
     )
 
     fun buildUdpPacket(

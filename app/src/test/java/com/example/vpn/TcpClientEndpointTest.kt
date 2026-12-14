@@ -189,4 +189,73 @@ class TcpClientEndpointTest {
         val pkt = parse(ep.synAck())
         assertEquals(6, pkt.ipVersion)
     }
+
+    // ---- Window scaling (RFC 7323) ---------------------------------------------------------
+
+    private fun synWithOptions(vararg options: Int): ByteArray {
+        // 20-byte TCP header + options padded to a multiple of 4; we only need the options parsed.
+        val opts = options.map { it.toByte() }.toByteArray()
+        val padded = opts.copyOf((opts.size + 3) / 4 * 4)
+        val tcpLen = 20 + padded.size
+        val out = ByteArray(20 + tcpLen)
+        out[0] = 0x45
+        PacketParser.writeU16(out, 2, out.size)
+        out[9] = PacketParser.PROTO_TCP.toByte()
+        System.arraycopy(clientIp, 0, out, 12, 4)
+        System.arraycopy(serverIp, 0, out, 16, 4)
+        PacketParser.writeU16(out, 20, 40000)
+        PacketParser.writeU16(out, 22, 443)
+        out[32] = ((tcpLen / 4) shl 4).toByte()
+        out[33] = PacketParser.TCP_SYN.toByte()
+        PacketParser.writeU16(out, 34, 65535)
+        System.arraycopy(padded, 0, out, 40, padded.size)
+        return out
+    }
+
+    @Test
+    fun `syn window scale option is parsed among other options`() {
+        // MSS 1460, NOP, window scale 7, SACK permitted
+        val syn = parse(synWithOptions(2, 4, 5, 0xB4, 1, 3, 3, 7, 4, 2))
+        assertEquals(7, syn.windowScale)
+    }
+
+    @Test
+    fun `missing or malformed window scale yields none`() {
+        assertEquals(PacketParser.NO_WINDOW_SCALE, parse(synWithOptions(2, 4, 5, 0xB4)).windowScale)
+        // option claims length 9 but only 4 bytes remain
+        assertEquals(PacketParser.NO_WINDOW_SCALE, parse(synWithOptions(3, 9, 7, 0)).windowScale)
+        // zero length would loop forever in a careless parser
+        assertEquals(PacketParser.NO_WINDOW_SCALE, parse(synWithOptions(8, 0, 0, 0)).windowScale)
+    }
+
+    @Test
+    fun `window scale shift is capped at 14`() {
+        assertEquals(14, parse(synWithOptions(1, 3, 3, 200, 0)).windowScale)
+    }
+
+    @Test
+    fun `syn ack offers window scale only when the client did`() {
+        val without = parse(TcpClientEndpoint(4, clientIp, 40000, serverIp, 443, 1L, 2L, 65535).synAck())
+        assertEquals(PacketParser.NO_WINDOW_SCALE, without.windowScale)
+
+        val withScale = TcpClientEndpoint(4, clientIp, 40000, serverIp, 443, 1L, 2L, 65535, clientWindowScale = 7)
+        val offered = parse(withScale.synAck())
+        assertEquals(0, offered.windowScale) // our own window stays unscaled
+    }
+
+    @Test
+    fun `scaled client window widens the send room`() {
+        val ep = TcpClientEndpoint(4, clientIp, 40000, serverIp, 443, 1L, 2L, 65535, clientWindowScale = 4)
+        ep.synAck()
+        ep.onClientAck(ep.serverSeq, 1000)
+        assertEquals(16_000L, ep.sendRoom())
+    }
+
+    @Test
+    fun `without scaling the raw window is used as is`() {
+        val ep = endpoint()
+        ep.synAck()
+        ep.onClientAck(ep.serverSeq, 1000)
+        assertEquals(1000L, ep.sendRoom())
+    }
 }

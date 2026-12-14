@@ -22,10 +22,15 @@ internal object PacketBuilder {
         payload: ByteArray? = null,
         payloadOffset: Int = 0,
         payloadLength: Int = 0,
-        mssOption: Int? = null
+        mssOption: Int? = null,
+        windowScaleOption: Int? = null
     ): ByteArray {
         val ipHeaderLen = if (ipVersion == 4) 20 else 40
-        val tcpOptionsLen = if (mssOption != null && (flags and TCP_SYN) != 0) 4 else 0
+        val isSyn = (flags and TCP_SYN) != 0
+        val writeMss = mssOption != null && isSyn
+        val writeScale = windowScaleOption != null && isSyn
+        // MSS = 4 bytes; window scale = NOP + kind + length + shift = 4 bytes (keeps 32-bit alignment).
+        val tcpOptionsLen = (if (writeMss) 4 else 0) + (if (writeScale) 4 else 0)
         val tcpHeaderLen = 20 + tcpOptionsLen
         val totalLen = ipHeaderLen + tcpHeaderLen + payloadLength
         val out = ByteArray(totalLen)
@@ -47,10 +52,18 @@ internal object PacketBuilder {
         // checksum at t+16 = 0
         // urgent pointer at t+18 = 0
 
-        if (tcpOptionsLen == 4 && mssOption != null) {
-            out[t + 20] = 0x02
-            out[t + 21] = 0x04
-            writeU16(out, t + 22, mssOption)
+        var option = t + 20
+        if (writeMss) {
+            out[option] = 0x02
+            out[option + 1] = 0x04
+            writeU16(out, option + 2, mssOption!!)
+            option += 4
+        }
+        if (writeScale) {
+            out[option] = 0x01 // NOP
+            out[option + 1] = 0x03
+            out[option + 2] = 0x03
+            out[option + 3] = windowScaleOption!!.coerceIn(0, 14).toByte()
         }
 
         if (payload != null && payloadLength > 0) {
