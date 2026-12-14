@@ -13,17 +13,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.io.FileInputStream
+import java.io.File
 
+/** Wires the long-lived singletons of the engine process. */
 class AppContainer(application: Application) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: AppDatabase = AppDatabase.getInstance(application)
-    val settingsRepository: SettingsRepository = SettingsRepository(application)
-    val ruleEvaluator: RuleEvaluator = RuleEvaluator(application.packageName)
-    val localCaManager: LocalCaManager = LocalCaManager(application)
-    val networkDetector: NetworkDetector = NetworkDetector(application, localCaManager)
-    val repository: FirewallRepository = FirewallRepository(
+    val settingsRepository = SettingsRepository(application)
+    val ruleEvaluator = RuleEvaluator(application.packageName)
+    val localCaManager = LocalCaManager(application)
+    val networkDetector = NetworkDetector(application, localCaManager)
+    val repository = FirewallRepository(
         context = application,
         dao = database.firewallDao(),
         settingsRepository = settingsRepository,
@@ -36,47 +37,40 @@ class AppContainer(application: Application) {
         }
         appScope.launch {
             runCatching { networkDetector.start() }
-            settingsRepository.settingsFlow.collect { settings ->
-                networkDetector.updateSettings(settings)
-            }
+            settingsRepository.settingsFlow.collect(networkDetector::updateSettings)
         }
     }
 }
 
 class NetWallApp : Application() {
-    val container: AppContainer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        AppContainer(this)
-    }
+
+    val container: AppContainer by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { AppContainer(this) }
 
     override fun onCreate() {
         super.onCreate()
-        // Only initialize Room / DataStore / NetworkDetector in the main engine process,
-        // avoiding multi-process DataStore locks in the lightweight :ui process.
-        if (isMainEngineProcess(this)) {
-            container
-        }
+        // Room, DataStore and the network detector belong to the engine process only; the
+        // lightweight :ui process must not open them (multi-process DataStore locking).
+        if (isMainEngineProcess(this)) container
     }
 
     companion object {
         fun isMainEngineProcess(context: Context): Boolean {
-            val processName = currentProcessName()
-            return processName.isNullOrBlank() || processName == context.packageName
+            val name = currentProcessName()
+            return name.isNullOrBlank() || name == context.packageName
         }
 
-        private fun currentProcessName(): String? {
+        private fun currentProcessName(): String? =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                return getProcessName()
+                getProcessName()
+            } else {
+                runCatching {
+                    File("/proc/self/cmdline").inputStream().use { input ->
+                        val buffer = ByteArray(256)
+                        val read = input.read(buffer)
+                        if (read <= 0) null
+                        else String(buffer, 0, buffer.indexOf(0).let { if (it in 0 until read) it else read }, Charsets.UTF_8).trim()
+                    }
+                }.getOrNull()
             }
-            return runCatching {
-                FileInputStream("/proc/self/cmdline").use { fis ->
-                    val buf = ByteArray(256)
-                    val len = fis.read(buf)
-                    if (len <= 0) return@runCatching null
-                    var end = 0
-                    while (end < len && buf[end] != 0.toByte()) end++
-                    String(buf, 0, end, Charsets.UTF_8).trim()
-                }
-            }.getOrNull()
-        }
     }
 }
