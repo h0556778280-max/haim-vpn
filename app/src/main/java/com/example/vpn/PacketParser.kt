@@ -81,13 +81,37 @@ object PacketParser {
         )
     }
 
+    private const val IPV6_HEADER_LEN = 40
+    private const val MAX_IPV6_EXTENSION_HEADERS = 8
+
     private fun parseIpv6(data: ByteArray, length: Int): ParsedPacket? {
-        if (length < 40) return null
+        if (length < IPV6_HEADER_LEN) return null
         val payloadLen = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
-        val effectiveLen = minOf(length, 40 + payloadLen)
-        val nextHeader = data[6].toInt() and 0xFF
+        val effectiveLen = minOf(length, IPV6_HEADER_LEN + payloadLen)
         val srcIp = data.copyOfRange(8, 24)
         val dstIp = data.copyOfRange(24, 40)
+
+        // Skip extension headers to reach the transport header.
+        var nextHeader = data[6].toInt() and 0xFF
+        var offset = IPV6_HEADER_LEN
+        var skipped = 0
+        while (nextHeader.isIpv6ExtensionHeader()) {
+            if (++skipped > MAX_IPV6_EXTENSION_HEADERS || offset + 8 > effectiveLen) return null
+            val headerLen = when (nextHeader) {
+                IPV6_FRAGMENT -> {
+                    // Only an "atomic" fragment (offset 0, no more fragments) is a whole packet; real
+                    // fragments would need reassembly, which IPv6 senders rarely trigger on a phone.
+                    val fragmentField = ByteOps.readU16(data, offset + 2)
+                    if ((fragmentField and 0xFFF9) != 0) return null
+                    8
+                }
+                IPV6_AUTH -> ((data[offset + 1].toInt() and 0xFF) + 2) * 4
+                else -> ((data[offset + 1].toInt() and 0xFF) + 1) * 8
+            }
+            nextHeader = data[offset].toInt() and 0xFF
+            offset += headerLen
+        }
+        if (offset > effectiveLen) return null
 
         return parseTransport(
             ipVersion = 6,
@@ -95,10 +119,20 @@ object PacketParser {
             srcIp = srcIp,
             dstIp = dstIp,
             data = data,
-            transportOffset = 40,
+            transportOffset = offset,
             packetLength = effectiveLen
         )
     }
+
+    private const val IPV6_HOP_BY_HOP = 0
+    private const val IPV6_ROUTING = 43
+    private const val IPV6_FRAGMENT = 44
+    private const val IPV6_AUTH = 51
+    private const val IPV6_DEST_OPTIONS = 60
+
+    private fun Int.isIpv6ExtensionHeader() =
+        this == IPV6_HOP_BY_HOP || this == IPV6_ROUTING || this == IPV6_FRAGMENT ||
+            this == IPV6_AUTH || this == IPV6_DEST_OPTIONS
 
     private fun parseTransport(
         ipVersion: Int,

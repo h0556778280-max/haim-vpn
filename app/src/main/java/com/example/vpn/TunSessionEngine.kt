@@ -225,6 +225,7 @@ class TunSessionEngine(
 
     private fun runTunReaderLoop() {
         val readBuffer = ByteArray(32768)
+        val reassembler = Ipv4Reassembler()
         while (running.get()) {
             val len = try {
                 tunInput.read(readBuffer)
@@ -234,10 +235,17 @@ class TunSessionEngine(
             if (len < 0) break
             if (len == 0) continue
 
-            val parsed = PacketParser.parse(readBuffer, len) ?: continue
+            // Fragments are put back together first; a whole datagram is a fresh array we already own.
+            val whole = if (Ipv4Reassembler.isFragment(readBuffer, len)) {
+                reassembler.offer(readBuffer, len) ?: continue
+            } else {
+                null
+            }
+            val parsed = if (whole != null) PacketParser.parse(whole, whole.size) else PacketParser.parse(readBuffer, len)
+            if (parsed == null) continue
             // Copy exact packet bytes so readBuffer can be reused immediately
-            val copy = readBuffer.copyOf(len)
-            commandQueue.offer(EngineCommand.HandlePacket(parsed, copy, len))
+            val copy = whole ?: readBuffer.copyOf(len)
+            commandQueue.offer(EngineCommand.HandlePacket(parsed, copy, copy.size))
             selectorRef.get()?.wakeup()
             // Backpressure: if the engine falls behind, slow the reader instead of growing memory without bound.
             // The kernel TUN queue then drops excess packets and TCP retransmits.
