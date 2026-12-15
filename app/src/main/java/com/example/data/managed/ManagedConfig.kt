@@ -46,7 +46,8 @@ data class ManagedConfig(
 
             fun <E : Enum<E>> choice(key: String, allowed: Set<E>, values: Array<E>): E? {
                 val raw = get(key) ?: return null
-                val text = (raw as? String)?.trim().orEmpty()
+                if (raw !is String) { invalid += key; return null }
+                val text = raw.trim()
                 if (text.isEmpty()) return null // an empty choice means "not managed"
                 val value = values.firstOrNull { it.name.equals(text, ignoreCase = true) }
                 if (value == null || value !in allowed) invalid += key
