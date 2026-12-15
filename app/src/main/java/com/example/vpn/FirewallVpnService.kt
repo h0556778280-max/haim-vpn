@@ -47,7 +47,12 @@ class FirewallVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val kind = classifyStart(
+            action = intent?.action,
+            hasIntent = intent != null,
+            explicitExtra = intent?.getBooleanExtra(EXTRA_EXPLICIT_START, false) == true
+        )
+        if (kind == StartKind.STOP) {
             stopVpn(userRequested = true)
             return START_NOT_STICKY
         }
@@ -61,8 +66,7 @@ class FirewallVpnService : VpnService() {
             return START_STICKY
         }
 
-        val reviveOrSticky = intent == null || intent.action == ACTION_REVIVE
-        if (reviveOrSticky) {
+        if (kind == StartKind.RECOVER) {
             serviceScope.launch {
                 // A failed read right after a process restart must never be taken as "the user turned it off".
                 val desired = readDesiredWithRetry()
@@ -74,13 +78,18 @@ class FirewallVpnService : VpnService() {
             return START_STICKY
         }
 
-        // Started by the system (Always-On) rather than by our own button.
-        val explicit = intent?.getBooleanExtra(EXTRA_EXPLICIT_START, false) == true
-        startVpn(isAlwaysOn = !explicit)
+        // SYSTEM: started by the system (Always-On) rather than by our own button. Nothing is read from the
+        // intent: the settings come from persistent storage and the managed configuration.
+        startVpn(isAlwaysOn = kind == StartKind.SYSTEM)
         return START_STICKY
     }
 
-    private fun startVpn(isAlwaysOn: Boolean) {
+    /** True when Android itself runs us as the Always-On VPN (API 29+); older versions rely on the inference. */
+    private fun systemAlwaysOn(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching { isAlwaysOn }.getOrDefault(false)
+
+    private fun startVpn(inferredAlwaysOn: Boolean) {
+        val isAlwaysOn = inferredAlwaysOn || systemAlwaysOn()
         val container = container
 
         // Probes must bypass the TUN, so hand the detector our protect() hook.
@@ -98,7 +107,7 @@ class FirewallVpnService : VpnService() {
                 VpnRevival.schedule(this, delayMs = 3_000L * establishAttempts)
                 serviceScope.launch {
                     delay(2_000L * establishAttempts)
-                    if (!engineIsUp && readDesiredWithRetry()) startVpn(isAlwaysOn)
+                    if (!engineIsUp && readDesiredWithRetry()) startVpn(inferredAlwaysOn)
                 }
                 return
             }
@@ -215,7 +224,9 @@ class FirewallVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        stopVpn(userRequested = true)
+        // Under a managed Always-On VPN the system starts us again, so a revoke must not record "the user
+        // turned it off"; for a manual VPN it does.
+        stopVpn(userRequested = !systemAlwaysOn())
         super.onRevoke()
     }
 

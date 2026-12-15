@@ -15,7 +15,10 @@ import com.example.data.model.ConnectionIdentity
 import com.example.data.model.FilterProvider
 import com.example.data.model.KnownConnection
 import com.example.data.model.LogGroupingMode
+import com.example.data.managed.ManagedConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "netwall_settings")
@@ -43,7 +46,11 @@ data class FirewallSettings(
     val knownConnections: List<KnownConnection> = emptyList()
 )
 
-class SettingsRepository(private val context: Context) {
+class SettingsRepository(
+    private val context: Context,
+    /** Admin-managed policy; takes precedence over what the user stored. Null when not managed (tests). */
+    private val managed: StateFlow<ManagedConfig>? = null
+) {
 
     private object Keys {
         val VPN_DESIRED_ENABLED = booleanPreferencesKey("vpn_desired_enabled")
@@ -82,7 +89,7 @@ class SettingsRepository(private val context: Context) {
     private inline fun <reified E : Enum<E>> Preferences.enum(key: Preferences.Key<String>): E? =
         this[key]?.let { name -> enumValues<E>().firstOrNull { it.name == name } }
 
-    val settingsFlow: Flow<FirewallSettings> = context.dataStore.data.map { p ->
+    private val storedFlow: Flow<FirewallSettings> = context.dataStore.data.map { p ->
         FirewallSettings(
             vpnDesiredEnabled = p[Keys.VPN_DESIRED_ENABLED] ?: false,
             defaultNewAppAction = p.enum<AppRuleAction>(Keys.DEFAULT_NEW_APP_ACTION) ?: AppRuleAction.BLOCK,
@@ -105,6 +112,10 @@ class SettingsRepository(private val context: Context) {
             knownConnections = ConnectionIdentity.decodeKnown(p[Keys.KNOWN_CONNECTIONS])
         )
     }
+
+    /** What every consumer sees: the stored settings with the administrator's managed values laid over them. */
+    val settingsFlow: Flow<FirewallSettings> =
+        if (managed == null) storedFlow else storedFlow.combine(managed) { stored, policy -> policy.applyTo(stored) }
 
     private suspend fun edit(block: (MutablePreferences) -> Unit) {
         context.dataStore.edit { block(it) }
