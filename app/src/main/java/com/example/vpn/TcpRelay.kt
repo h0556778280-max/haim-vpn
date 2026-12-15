@@ -186,6 +186,13 @@ internal class TcpRelay(
         }
         if (sessions.size >= MAX_SESSIONS) {
             // Resource guard: refuse new connections instead of exhausting file descriptors.
+            counters.blockedPackets.incrementAndGet()
+            val capUid = resolveUid(pkt)
+            val capPkg = repository.resolvePackageForUid(capUid)
+            recordLog(
+                capUid, capPkg, repository.resolveLabelForUid(capUid, capPkg), pkt.dstAddress.hostAddress.orEmpty(),
+                pkt.dstPort, "TCP", null, false, "הגעה לתקרת חיבורי TCP ($MAX_SESSIONS)", networkDetector.getCurrentContext()
+            )
             sendTcpReset(pkt)
             return
         }

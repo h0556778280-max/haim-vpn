@@ -218,4 +218,42 @@ class FragmentAndExtensionHeaderTest {
         val truncated = v6WithExtensions(0)
         assertNull(PacketParser.parse(truncated, 44))
     }
+
+    // ---- Unsupported protocols ---------------------------------------------------------------------
+
+    private fun ipv4WithProtocol(protocol: Int): ByteArray {
+        val p = ByteArray(40)
+        p[0] = 0x45
+        PacketParser.writeU16(p, 2, p.size)
+        p[9] = protocol.toByte()
+        System.arraycopy(src, 0, p, 12, 4)
+        System.arraycopy(dst, 0, p, 16, 4)
+        return p
+    }
+
+    @Test
+    fun `unsupported protocols are reported but relayable and ignored ones are not`() {
+        assertEquals(50, PacketParser.unsupportedProtocol(ipv4WithProtocol(50), 40)) // ESP
+        assertEquals(47, PacketParser.unsupportedProtocol(ipv4WithProtocol(47), 40)) // GRE
+        assertEquals(132, PacketParser.unsupportedProtocol(ipv4WithProtocol(132), 40)) // SCTP
+        for (quiet in listOf(1, 2, 6, 17)) {
+            assertEquals(-1, PacketParser.unsupportedProtocol(ipv4WithProtocol(quiet), 40))
+        }
+        assertEquals(-1, PacketParser.unsupportedProtocol(ByteArray(10), 10))
+    }
+
+    @Test
+    fun `unsupported ipv6 protocols are found behind extension headers`() {
+        val pkt = v6WithExtensions(0, 60)
+        pkt[40 + 8] = 50 // the last extension header now points at ESP
+        assertEquals(50, PacketParser.unsupportedProtocol(pkt, pkt.size))
+        val udp = v6WithExtensions(0)
+        assertEquals(-1, PacketParser.unsupportedProtocol(udp, udp.size))
+    }
+
+    @Test
+    fun `protocol names are readable`() {
+        assertEquals("ESP", PacketParser.protocolName(50))
+        assertEquals("IP-99", PacketParser.protocolName(99))
+    }
 }

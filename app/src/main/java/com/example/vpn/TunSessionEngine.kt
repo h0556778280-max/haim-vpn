@@ -254,7 +254,10 @@ class TunSessionEngine(
                 else -> null
             }
             val parsed = if (whole != null) PacketParser.parse(whole, whole.size) else PacketParser.parse(readBuffer, len)
-            if (parsed == null) continue
+            if (parsed == null) {
+                reportUnsupported(readBuffer, len)
+                continue
+            }
             // Copy exact packet bytes so readBuffer can be reused immediately
             val copy = whole ?: readBuffer.copyOf(len)
             commandQueue.offer(EngineCommand.HandlePacket(parsed, copy, copy.size))
@@ -265,6 +268,27 @@ class TunSessionEngine(
                 try { Thread.sleep(2) } catch (_: InterruptedException) { break }
             }
         }
+    }
+
+    private val lastUnsupportedLogMs = HashMap<Int, Long>() // reader thread only
+
+    /** A packet the engine cannot relay still leaves a trace in the log (at most one line a second per protocol). */
+    private fun reportUnsupported(data: ByteArray, length: Int) {
+        val protocol = PacketParser.unsupportedProtocol(data, length)
+        if (protocol < 0) return
+        counters.blockedPackets.incrementAndGet()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - (lastUnsupportedLogMs[protocol] ?: -2000L) < 1000L) return
+        lastUnsupportedLogMs[protocol] = now
+        val destination = runCatching {
+            val isV4 = (data[0].toInt() ushr 4) == 4
+            java.net.InetAddress.getByAddress(if (isV4) data.copyOfRange(16, 20) else data.copyOfRange(24, 40)).hostAddress
+        }.getOrNull().orEmpty()
+        val pkg = repository.resolvePackageForUid(-1)
+        recordLog(
+            -1, pkg, repository.resolveLabelForUid(-1, pkg), destination, 0, PacketParser.protocolName(protocol), null,
+            false, "פרוטוקול לא נתמך: אנדרואיד אינה מאפשרת להעביר אותו (נחסם)", networkDetector.getCurrentContext()
+        )
     }
 
     private fun enqueueTunWrite(packetBytes: ByteArray) = tunWriter.enqueue(packetBytes)

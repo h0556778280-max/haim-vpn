@@ -10,6 +10,7 @@ import java.nio.ByteBuffer
 object PacketParser {
 
     const val PROTO_ICMP = 1
+    const val PROTO_IGMP = 2
     const val PROTO_TCP = 6
     const val PROTO_UDP = 17
     const val PROTO_ICMPV6 = 58
@@ -58,6 +59,49 @@ object PacketParser {
             6 -> parseIpv6(data, length)
             else -> null
         }
+    }
+
+    /**
+     * IP protocol number of a packet the engine cannot relay (ESP, GRE, SCTP, ...), or -1 when the packet is
+     * relayable, a protocol that is ignored on purpose (IGMP, other ICMP), a fragment, or malformed.
+     * Android gives a VPN app no raw sockets, so these can only be reported, never forwarded.
+     */
+    fun unsupportedProtocol(data: ByteArray, length: Int): Int {
+        if (length < 20) return -1
+        val protocol = when ((data[0].toInt() ushr 4) and 0x0F) {
+            4 -> if ((((data[6].toInt() and 0x3F) shl 8) or (data[7].toInt() and 0xFF)) != 0) -1 else data[9].toInt() and 0xFF
+            6 -> ipv6FinalProtocol(data, length)
+            else -> -1
+        }
+        return when (protocol) {
+            -1, PROTO_TCP, PROTO_UDP, PROTO_ICMP, PROTO_ICMPV6, PROTO_IGMP -> -1
+            else -> protocol
+        }
+    }
+
+    private fun ipv6FinalProtocol(data: ByteArray, length: Int): Int {
+        if (length < IPV6_HEADER_LEN) return -1
+        var nextHeader = data[6].toInt() and 0xFF
+        var offset = IPV6_HEADER_LEN
+        var walked = 0
+        while (nextHeader.isIpv6ExtensionHeader()) {
+            if (++walked > MAX_IPV6_EXTENSION_HEADERS || offset + 8 > length) return -1
+            if (nextHeader == IPV6_FRAGMENT) return -1
+            val len = ipv6ExtensionLength(nextHeader, data, offset)
+            nextHeader = data[offset].toInt() and 0xFF
+            offset += len
+        }
+        return nextHeader
+    }
+
+    fun protocolName(protocol: Int): String = when (protocol) {
+        2 -> "IGMP"
+        41 -> "IPv6-in-IP"
+        47 -> "GRE"
+        50 -> "ESP"
+        51 -> "AH"
+        132 -> "SCTP"
+        else -> "IP-$protocol"
     }
 
     private fun parseIpv4(data: ByteArray, length: Int): ParsedPacket? {

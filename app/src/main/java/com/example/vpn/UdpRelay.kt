@@ -54,7 +54,16 @@ internal class UdpRelay(
         val isDns = pkt.dstPort == DNS_PORT
         val key = SessionKey(pkt.ipVersion, PacketParser.PROTO_UDP, pkt.srcIp, pkt.srcPort, pkt.dstIp, pkt.dstPort)
         val existing = sessions[key]
-        if (existing == null && sessions.size >= MAX_SESSIONS) return
+        if (existing == null && sessions.size >= MAX_SESSIONS) {
+            counters.blockedPackets.incrementAndGet()
+            val capUid = resolveUid(pkt)
+            val capPkg = repository.resolvePackageForUid(capUid)
+            log(
+                capUid, capPkg, repository.resolveLabelForUid(capUid, capPkg), pkt.dstAddress.hostAddress.orEmpty(),
+                pkt.dstPort, "UDP", null, false, "הגעה לתקרת חיבורי UDP ($MAX_SESSIONS)", networkDetector.getCurrentContext()
+            )
+            return
+        }
 
         val uid = existing?.uid ?: resolveUid(pkt)
         val pkg = existing?.packageName ?: repository.resolvePackageForUid(uid)
