@@ -72,7 +72,7 @@ class FirewallVpnService : VpnService() {
                 val desired = readDesiredWithRetry()
                 when {
                     !desired -> stopVpn(userRequested = false)
-                    !engineIsUp -> startVpn(isAlwaysOn = true)
+                    !engineIsUp -> startVpn(inferredAlwaysOn = true)
                 }
             }
             return START_STICKY
@@ -80,7 +80,7 @@ class FirewallVpnService : VpnService() {
 
         // SYSTEM: started by the system (Always-On) rather than by our own button. Nothing is read from the
         // intent: the settings come from persistent storage and the managed configuration.
-        startVpn(isAlwaysOn = kind == StartKind.SYSTEM)
+        startVpn(inferredAlwaysOn = kind == StartKind.SYSTEM)
         return START_STICKY
     }
 
