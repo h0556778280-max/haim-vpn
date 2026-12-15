@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.telephony.TelephonyManager
 import com.example.data.model.FilterProvider
+import com.example.data.model.KnownConnection
 import com.example.data.model.NetworkContext
 import com.example.data.model.NetworkTransport
 import com.example.data.preferences.FirewallSettings
@@ -19,22 +20,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URL
 import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 
 class NetworkDetector(
     private val context: Context,
@@ -47,6 +39,12 @@ class NetworkDetector(
         context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectionResolver = ConnectionResolver(context)
+
+    /** Called once per run for every identifiable connection, so the settings app can offer it as a choice. */
+    @Volatile
+    var onConnectionSeen: (KnownConnection) -> Unit = {}
+    private val announcedConnections = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val _networkContext = MutableStateFlow(NetworkContext())
     val networkContext: StateFlow<NetworkContext> = _networkContext.asStateFlow()
@@ -134,6 +132,22 @@ class NetworkDetector(
 
     fun getBestPhysicalNetwork(): Network? = findBestPhysicalNetwork()
 
+    /**
+     * Cheap re-read of which Wi-Fi / SIM this is. The Wi-Fi name only becomes readable once the location permission is
+     * granted, which no network callback reports, so status queries call this.
+     */
+    fun refreshConnectionIdentity() {
+        val net = underlyingNetwork ?: return
+        val prev = _networkContext.value
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull()
+        val connection = connectionResolver.identify(prev.transport, caps)
+        if (connection.key == prev.connectionKey && connection.label == prev.connectionLabel) return
+        if (connection.key.isNotEmpty() && announcedConnections.add(connection.key)) {
+            onConnectionSeen(KnownConnection(connection.key, connection.label, prev.transport))
+        }
+        _networkContext.value = prev.copy(connectionKey = connection.key, connectionLabel = connection.label)
+    }
+
     fun triggerManualProbe() {
         refreshPhysicalState(triggerProbe = true, forceProbe = true)
     }
@@ -190,6 +204,11 @@ class NetworkDetector(
             NetworkTransport.UNKNOWN -> "ללא חיבור"
         }
 
+        val connection = connectionResolver.identify(transport, caps)
+        if (connection.key.isNotEmpty() && announcedConnections.add(connection.key)) {
+            onConnectionSeen(KnownConnection(connection.key, connection.label, transport))
+        }
+
         val dnsStrings = linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
         val iface = linkProps?.interfaceName.orEmpty()
         val settings = latestSettings.get()
@@ -209,6 +228,8 @@ class NetworkDetector(
             transport = transport,
             isConnected = net != null,
             carrierOrNetworkName = carrierName,
+            connectionKey = connection.key,
+            connectionLabel = connection.label,
             interfaceName = iface,
             dnsServers = dnsStrings,
             // Unknown network = no NetFree/Etrog assumed. A changed network never inherits the old provider.
@@ -240,7 +261,7 @@ class NetworkDetector(
         ) {
             lastProbedNetworkHandle = handle
             lastProbeStartedMs = now
-            runProbeAsync(net, linkProps, settings)
+            runProbeAsync(net)
         }
     }
 
@@ -249,170 +270,42 @@ class NetworkDetector(
     @Volatile private var lastProbeStartedMs: Long = 0L
     @Volatile private var caScanCache: Triple<String, Long, Pair<Boolean, Boolean>>? = null
 
-    private fun runProbeAsync(
-        network: Network,
-        linkProps: LinkProperties?,
-        settings: FirewallSettings
-    ) {
+    private val tracker = ProviderTracker()
+
+    /**
+     * Probes [network] now, then keeps re-checking while the engine filters: quickly after an inconclusive round,
+     * once more to confirm before dropping a filtered result, and every few minutes to notice later changes.
+     */
+    private fun runProbeAsync(network: Network) {
         probeJob?.cancel()
+        tracker.reset()
         probeJob = scope.launch {
-            val result = executeDetectionProbe(network, linkProps, settings)
-            // Drop stale results: probe cancelled, or the active network changed while it ran.
-            if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
-            // Only apply if manual override wasn't enabled during probe
-            if (latestSettings.get().manualProviderOverride == null) {
-                _networkContext.value = _networkContext.value.copy(
-                    provider = result.first,
-                    probeSummary = result.second,
-                    lastProbeTimestampMs = System.currentTimeMillis(),
+            val transport = SocketProbeTransport(network, socketProtectorRef.get())
+            var attempt = 0
+            while (isActive) {
+                val settings = latestSettings.get()
+                val domains = runCatching { connectivityManager.getLinkProperties(network)?.domains }.getOrNull()
+                val outcome = ProviderProbe.detect(domains, settings, transport)
+                // Drop stale results: probe cancelled, network changed or a manual override took over meanwhile.
+                if (!isActive || underlyingNetwork?.networkHandle != network.networkHandle) return@launch
+                if (latestSettings.get().manualProviderOverride != null) return@launch
+
+                val current = _networkContext.value
+                val decision = tracker.apply(current.provider, outcome)
+                _networkContext.value = current.copy(
+                    provider = decision.provider,
+                    probeSummary = decision.summary,
+                    lastProbeTimestampMs = if (outcome.conclusive) System.currentTimeMillis() else current.lastProbeTimestampMs,
                     isManualProviderOverride = false
                 )
+
+                // Re-checking costs battery and only matters while the engine is filtering traffic.
+                if (!FirewallVpnService.vpnStats.value.isRunning) return@launch
+                val wait = ProbeSchedule.nextDelayMs(attempt, outcome, tracker.pendingDowngrade)
+                attempt = if (outcome.conclusive) 0 else attempt + 1
+                delay(wait)
             }
         }
-    }
-
-    private fun executeDetectionProbe(
-        network: Network,
-        linkProps: LinkProperties?,
-        settings: FirewallSettings
-    ): Pair<FilterProvider, String> {
-        val keywords = settings.etrogKeywords
-            .split(',', ';')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
-
-        // Step 1: Passive DNS / Search-domain metadata check
-        val domainHint = linkProps?.domains?.lowercase().orEmpty()
-        if (keywords.any { domainHint.contains(it) }) {
-            return FilterProvider.ETROG to "זוהה לפי סיומת DNS ($domainHint)"
-        }
-        if (domainHint.contains("netfree")) {
-            return FilterProvider.NETFREE to "זוהה לפי סיומת DNS ($domainHint)"
-        }
-
-        // Step 2: Active NetFree probe (protected socket / bound to physical network)
-        val netfreeProbe = checkNetFreeEndpoint(network, settings.netfreeProbeUrl)
-        if (netfreeProbe != null) {
-            return FilterProvider.NETFREE to netfreeProbe
-        }
-
-        // Step 3: TLS Certificate Issuer inspection on standard HTTPS host (detects NetFree or Etrog SSL filtering)
-        val certIssuer = inspectTlsIssuer(network, "www.google.com", 443)
-        if (certIssuer != null) {
-            val lowerIssuer = certIssuer.lowercase()
-            if (lowerIssuer.contains("netfree")) {
-                return FilterProvider.NETFREE to "זוהתה תעודת SSL של נטפרי"
-            }
-            if (keywords.any { lowerIssuer.contains(it) }) {
-                return FilterProvider.ETROG to "זוהתה תעודת SSL של אתרוג/רימון"
-            }
-        }
-
-        // Step 4: Active Etrog / Rimon portal host probe
-        val etrogHost = settings.etrogProbeHost.trim()
-        if (etrogHost.isNotEmpty()) {
-            val etrogCheck = checkHostContainsKeywords(network, etrogHost, keywords + listOf("etrog", "rimon", "אתרוג", "רימון"))
-            if (etrogCheck != null) {
-                return FilterProvider.ETROG to etrogCheck
-            }
-        }
-
-        return FilterProvider.STANDARD to "רשת רגילה (לא זוהה סינון נטפרי או אתרוג)"
-    }
-
-    private fun openProtectedSocket(network: Network, host: String, port: Int, timeoutMs: Int = 2500): Socket? {
-        val protector = socketProtectorRef.get()
-        return runCatching {
-            val addrs = network.getAllByName(host)
-            val targetAddr = addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull() ?: return null
-            val socket = Socket()
-            try {
-                if (protector != null) {
-                    if (!protector(socket)) throw java.io.IOException("protect() failed")
-                } else {
-                    network.bindSocket(socket)
-                }
-                socket.soTimeout = timeoutMs
-                socket.connect(InetSocketAddress(targetAddr, port), timeoutMs)
-                socket
-            } catch (e: Exception) {
-                runCatching { socket.close() }
-                throw e
-            }
-        }.getOrNull()
-    }
-
-    private fun checkNetFreeEndpoint(network: Network, probeUrl: String): String? {
-        val parsed = runCatching { URL(probeUrl) }.getOrNull() ?: return null
-        val host = parsed.host
-        val port = if (parsed.port > 0) parsed.port else if (parsed.protocol == "https") 443 else 80
-        val path = parsed.file.ifEmpty { "/user/0" }
-
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, port) ?: return null
-            rawSocket.use { sock ->
-                if (parsed.protocol == "https") {
-                    val sslSocket = createTrustAllSslFactory().createSocket(sock, host, port, true) as SSLSocket
-                    sslSocket.soTimeout = 2500
-                    sslSocket.startHandshake()
-                    val certs = sslSocket.session.peerCertificates
-                    val issuer = (certs.firstOrNull() as? X509Certificate)?.issuerX500Principal?.name.orEmpty()
-                    if (issuer.lowercase().contains("netfree")) {
-                        return "זוהה שרת ותעודת נטפרי ($host)"
-                    }
-                    val out = sslSocket.outputStream
-                    out.write("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.flush()
-                    val body = BufferedReader(InputStreamReader(sslSocket.inputStream)).readText()
-                    if (body.contains("isNetFree", ignoreCase = true) || body.contains("netfree", ignoreCase = true)) {
-                        return "זוהה חיבור נטפרי פעיל ($host)"
-                    }
-                } else {
-                    val out = sock.getOutputStream()
-                    out.write("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.flush()
-                    val body = BufferedReader(InputStreamReader(sock.getInputStream())).readText()
-                    if (body.contains("isNetFree", ignoreCase = true) || body.contains("netfree", ignoreCase = true)) {
-                        return "זוהה חיבור נטפרי פעיל ($host)"
-                    }
-                }
-            }
-            null
-        }.getOrNull()
-    }
-
-    private fun inspectTlsIssuer(network: Network, host: String, port: Int): String? {
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, port) ?: return null
-            rawSocket.use { sock ->
-                val sslSocket = createTrustAllSslFactory().createSocket(sock, host, port, true) as SSLSocket
-                sslSocket.soTimeout = 2500
-                sslSocket.startHandshake()
-                val cert = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
-                cert?.issuerX500Principal?.name
-            }
-        }.getOrNull()
-    }
-
-    private fun checkHostContainsKeywords(
-        network: Network,
-        host: String,
-        keywords: List<String>
-    ): String? {
-        return runCatching {
-            val rawSocket = openProtectedSocket(network, host, 80) ?: return null
-            rawSocket.use { sock ->
-                val out = sock.getOutputStream()
-                out.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray())
-                out.flush()
-                val response = BufferedReader(InputStreamReader(sock.getInputStream())).readText().take(4096).lowercase()
-                if (keywords.any { response.contains(it) }) {
-                    "זוהה פורטל אתרוג/רימון ($host)"
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
     }
 
     private fun inspectInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
@@ -426,10 +319,7 @@ class NetworkDetector(
     }
 
     private fun scanInstalledCaCerts(settings: FirewallSettings): Pair<Boolean, Boolean> {
-        val etrogWords = settings.etrogKeywords
-            .split(',', ';')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
+        val etrogWords = ProviderProbe.keywords(settings.etrogKeywords)
 
         var foundNetfree = false
         var foundEtrog = false
@@ -449,27 +339,6 @@ class NetworkDetector(
         }
         return foundNetfree to foundEtrog
     }
-
-    private fun createTrustAllSslFactory() = SSLContext.getInstance("TLS").apply {
-        val defaultTmf = runCatching {
-            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(null as KeyStore?)
-            }
-        }.getOrNull()
-        val defaultTm = defaultTmf?.trustManagers?.filterIsInstance<X509TrustManager>()?.firstOrNull()
-
-        val probeTm = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-                // Delegate to OS TrustManager (which trusts System + User NetFree CA certs via network_security_config)
-                // while still allowing peer-issuer inspection if the device hasn't installed the filter CA yet.
-                runCatching { defaultTm?.checkServerTrusted(chain, authType) }
-            }
-            override fun getAcceptedIssuers(): Array<X509Certificate> =
-                defaultTm?.acceptedIssuers ?: emptyArray()
-        })
-        init(null, probeTm, null)
-    }.socketFactory
 
     companion object {
         private const val MIN_PROBE_INTERVAL_MS = 30_000L

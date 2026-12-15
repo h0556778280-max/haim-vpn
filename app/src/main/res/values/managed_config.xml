@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mc_default_new_app_title">Default action for new apps</string>
+    <string name="mc_default_new_app_desc">What happens to a newly installed app until it is configured. BLOCK is the safe default.</string>
+    <string name="mc_default_system_app_title">Default action for system apps</string>
+    <string name="mc_default_system_app_desc">What happens to system apps that have no rule of their own.</string>
+    <string name="mc_global_domain_mode_title">Global domain filter</string>
+    <string name="mc_global_domain_mode_desc">WHITELIST_ONLY allows only listed domains; BLACKLIST_ONLY blocks only listed domains.</string>
+    <string name="mc_logging_title">Connection log</string>
+    <string name="mc_logging_desc">Record allowed and blocked connections in the log.</string>
+
+    <string-array name="mc_app_action_labels">
+        <item>Allow</item>
+        <item>Block</item>
+        <item>Filter by domain</item>
+    </string-array>
+    <string-array name="mc_app_action_values">
+        <item>ALLOW</item>
+        <item>BLOCK</item>
+        <item>DOMAIN_FILTER</item>
+    </string-array>
+    <string-array name="mc_domain_mode_labels">
+        <item>Only listed domains are allowed</item>
+        <item>Only listed domains are blocked</item>
+    </string-array>
+    <string-array name="mc_domain_mode_values">
+        <item>WHITELIST_ONLY</item>
+        <item>BLACKLIST_ONLY</item>
+    </string-array>
+</resources>

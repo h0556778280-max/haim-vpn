@@ -63,7 +63,10 @@ data class NetworkContext(
     val isManualProviderOverride: Boolean = false,
     val netfreeCertInstalled: Boolean = false,
     val etrogCertInstalled: Boolean = false,
-    val localCaInstalled: Boolean = false
+    val localCaInstalled: Boolean = false,
+    /** Stable id of the current connection (see ConnectionIdentity); empty when it cannot be identified. */
+    val connectionKey: String = "",
+    val connectionLabel: String = ""
 )
 
 data class InstalledAppInfo(
@@ -81,5 +84,9 @@ data class VpnStats(
     val allowedPackets: Long = 0L,
     val blockedPackets: Long = 0L,
     val bytesForwarded: Long = 0L,
+    /** Share of time the engine's selector thread was busy in the last window, 0..100. */
+    val engineLoadPercent: Int = 0,
+    /** Highest load among the recent windows (about the last 15 seconds). */
+    val engineLoadPeakPercent: Int = 0,
     val lastError: String? = null
 )

@@ -71,7 +71,9 @@ data class NetworkContext(
     val isManualProviderOverride: Boolean = false,
     val netfreeCertInstalled: Boolean = false,
     val etrogCertInstalled: Boolean = false,
-    val localCaInstalled: Boolean = false
+    val localCaInstalled: Boolean = false,
+    val connectionKey: String = "",
+    val connectionLabel: String = ""
 )
 
 data class InstalledAppInfo(
@@ -89,6 +91,8 @@ data class VpnStats(
     val allowedPackets: Long = 0L,
     val blockedPackets: Long = 0L,
     val bytesForwarded: Long = 0L,
+    val engineLoadPercent: Int = 0,
+    val engineLoadPeakPercent: Int = 0,
     val lastError: String? = null
 )
 
@@ -106,7 +110,10 @@ data class FirewallSettings(
     val etrogProbeHost: String = "welcome.etrog.net.il",
     val etrogKeywords: String = "etrog,rimon,netspark",
     val manualProviderOverride: FilterProvider? = null,
-    val advancedSignatureProtection: Boolean = false
+    val advancedSignatureProtection: Boolean = false,
+    val allowedConnections: Set<String> = emptySet(),
+    val appAllowedConnections: Map<String, Set<String>> = emptyMap(),
+    val knownConnections: List<KnownConnection> = emptyList()
 )
 
 data class AppRuleEntity(

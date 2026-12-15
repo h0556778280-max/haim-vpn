@@ -6,7 +6,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
+private val DarkColors = darkColorScheme(
     primary = CyberTeal,
     onPrimary = Color(0xFF00241E),
     primaryContainer = CyberTealContainer,
@@ -32,7 +32,7 @@ private val DarkColorScheme = darkColorScheme(
     outline = OutlineDark
 )
 
-private val LightColorScheme = lightColorScheme(
+private val LightColors = lightColorScheme(
     primary = TealLightPrimary,
     onPrimary = Color.White,
     primaryContainer = TealLightContainer,
@@ -58,14 +58,11 @@ private val LightColorScheme = lightColorScheme(
     outline = OutlineLight
 )
 
+/** Dark is the default: it saves battery on OLED screens. */
 @Composable
-fun NetWallTheme(
-    darkTheme: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+fun NetWallTheme(darkTheme: Boolean = true, content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = if (darkTheme) DarkColors else LightColors,
         typography = Typography,
         content = content
     )

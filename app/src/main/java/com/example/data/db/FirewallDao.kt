@@ -5,10 +5,15 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import com.example.data.model.DomainListType
+import com.example.data.model.DomainMatchMode
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface FirewallDao {
+
+    // --- App rules ---------------------------------------------------------------------------
+
     @Query("SELECT * FROM app_rules ORDER BY packageName ASC")
     fun observeAllAppRules(): Flow<List<AppRuleEntity>>
 
@@ -30,6 +35,8 @@ interface FirewallDao {
     @Query("DELETE FROM app_rules")
     suspend fun clearAppRules()
 
+    // --- Domain rules ------------------------------------------------------------------------
+
     @Query("SELECT * FROM domain_rules ORDER BY createdAt DESC")
     fun observeAllDomainRules(): Flow<List<DomainRuleEntity>>
 
@@ -46,7 +53,7 @@ interface FirewallDao {
     suspend fun setDomainRuleEnabled(id: Long, enabled: Boolean)
 
     @Query("UPDATE domain_rules SET matchMode = :matchMode WHERE id = :id")
-    suspend fun setDomainRuleMatchMode(id: Long, matchMode: com.example.data.model.DomainMatchMode)
+    suspend fun setDomainRuleMatchMode(id: Long, matchMode: DomainMatchMode)
 
     @Query("UPDATE domain_rules SET includeSubpaths = :includeSubpaths WHERE id = :id")
     suspend fun setDomainRuleIncludeSubpaths(id: Long, includeSubpaths: Boolean)
@@ -54,14 +61,20 @@ interface FirewallDao {
     @Query("DELETE FROM domain_rules WHERE id = :id")
     suspend fun deleteDomainRule(id: Long)
 
-    @Query("DELETE FROM domain_rules WHERE pattern = :pattern AND listType = :listType AND ((packageName IS NULL AND :packageName IS NULL) OR packageName = :packageName)")
-    suspend fun deleteDomainRuleByPattern(pattern: String, listType: com.example.data.model.DomainListType, packageName: String?)
+    /** [packageName] null targets global rules only. */
+    @Query(
+        "DELETE FROM domain_rules WHERE pattern = :pattern AND listType = :listType " +
+            "AND ((packageName IS NULL AND :packageName IS NULL) OR packageName = :packageName)"
+    )
+    suspend fun deleteDomainRuleByPattern(pattern: String, listType: DomainListType, packageName: String?)
 
     @Query("DELETE FROM domain_rules WHERE packageName = :packageName")
     suspend fun deleteDomainRulesForPackage(packageName: String)
 
     @Query("DELETE FROM domain_rules")
     suspend fun clearDomainRules()
+
+    // --- Recorded signatures -----------------------------------------------------------------
 
     @Query("SELECT * FROM app_signatures ORDER BY packageName ASC")
     fun observeAllAppSignatures(): Flow<List<AppSignatureEntity>>
@@ -87,6 +100,9 @@ interface FirewallDao {
     @Query("DELETE FROM app_signatures")
     suspend fun clearAppSignatures()
 
+    // --- Multi-table operations --------------------------------------------------------------
+
+    /** Forgets everything configured for one app: rule, its domain rules and its signature. */
     @Transaction
     suspend fun resetPackageRulesToDefault(packageName: String) {
         deleteAppRule(packageName)
@@ -94,6 +110,7 @@ interface FirewallDao {
         deleteAppSignature(packageName)
     }
 
+    /** Atomically swaps the whole rule set (backup import). */
     @Transaction
     suspend fun replaceAllRules(
         appRules: List<AppRuleEntity>,
@@ -108,6 +125,8 @@ interface FirewallDao {
         if (appSignatures.isNotEmpty()) insertAppSignatures(appSignatures)
     }
 
+    // --- Connection log ----------------------------------------------------------------------
+
     @Query("SELECT * FROM connection_logs ORDER BY timestamp DESC LIMIT :limit")
     fun observeRecentLogs(limit: Int = 250): Flow<List<ConnectionLogEntity>>
 
@@ -120,6 +139,9 @@ interface FirewallDao {
     @Query("DELETE FROM connection_logs")
     suspend fun clearLogs()
 
-    @Query("DELETE FROM connection_logs WHERE id NOT IN (SELECT id FROM connection_logs ORDER BY timestamp DESC LIMIT :keepCount)")
+    @Query(
+        "DELETE FROM connection_logs WHERE id NOT IN " +
+            "(SELECT id FROM connection_logs ORDER BY timestamp DESC LIMIT :keepCount)"
+    )
     suspend fun pruneOldLogs(keepCount: Int = 500)
 }

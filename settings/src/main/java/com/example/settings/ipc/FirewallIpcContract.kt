@@ -32,6 +32,12 @@ object FirewallIpcContract {
     const val METHOD_UPDATE_APP_RULE_FIELDS = "update_app_rule_fields"
     const val METHOD_APPLY_ALL_SYSTEM_APPS = "apply_all_system_apps"
     const val METHOD_RESET_SYSTEM_APPS = "reset_system_apps"
+    const val METHOD_RESET_APP_RULE = "reset_app_rule"
+    const val METHOD_REFRESH_SIGNATURES = "refresh_signatures"
+    const val METHOD_SET_ALLOWED_CONNECTIONS = "set_allowed_connections"
+    const val METHOD_SET_APP_ALLOWED_CONNECTIONS = "set_app_allowed_connections"
+    const val METHOD_ADD_KNOWN_CONNECTION = "add_known_connection"
+    const val METHOD_FORGET_CONNECTION = "forget_connection"
     const val METHOD_ADD_DOMAIN_RULE = "add_domain_rule"
     const val METHOD_ADD_DOMAIN_RULES_BULK = "add_domain_rules_bulk"
     const val METHOD_SET_DOMAIN_RULE_ENABLED = "set_domain_rule_enabled"
@@ -45,6 +51,9 @@ object FirewallIpcContract {
     const val METHOD_SET_ADVANCED_SIGNATURE_PROTECTION = "set_advanced_signature_protection"
 
     const val KEY_OK = "ok"
+    const val KEY_CONNECTIONS = "connections"
+    const val KEY_CONNECTION_KEY = "connection_key"
+    const val KEY_CONNECTION_LABEL = "connection_label"
     const val KEY_ADDED_COUNT = "added_count"
     const val KEY_ERROR = "error"
 

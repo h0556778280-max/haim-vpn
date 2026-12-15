@@ -5,64 +5,28 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import com.example.settings.R
 
-val HeeboFontFamily = FontFamily(
-    Font(R.font.heebo, FontWeight.Normal)
-)
+val HeeboFontFamily = FontFamily(Font(R.font.heebo, FontWeight.Normal))
 
-val JetBrainsMonoFontFamily = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal)
-)
+val JetBrainsMonoFontFamily = FontFamily(Font(R.font.jetbrains_mono, FontWeight.Normal))
+
+private fun text(
+    weight: FontWeight,
+    size: TextUnit,
+    lineHeight: TextUnit,
+    family: FontFamily = HeeboFontFamily
+) = TextStyle(fontFamily = family, fontWeight = weight, fontSize = size, lineHeight = lineHeight)
 
 val Typography = Typography(
-    headlineSmall = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
-        lineHeight = 26.sp
-    ),
-    titleLarge = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 18.sp,
-        lineHeight = 24.sp
-    ),
-    titleMedium = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        lineHeight = 21.sp
-    ),
-    bodyLarge = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 18.sp
-    ),
-    bodySmall = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 11.5.sp,
-        lineHeight = 16.sp
-    ),
-    labelMedium = TextStyle(
-        fontFamily = HeeboFontFamily,
-        fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp
-    ),
-    labelSmall = TextStyle(
-        fontFamily = JetBrainsMonoFontFamily,
-        fontWeight = FontWeight.Medium,
-        fontSize = 10.5.sp,
-        lineHeight = 14.sp
-    )
+    headlineSmall = text(FontWeight.Bold, 20.sp, 26.sp),
+    titleLarge = text(FontWeight.Bold, 18.sp, 24.sp),
+    titleMedium = text(FontWeight.SemiBold, 15.sp, 21.sp),
+    bodyLarge = text(FontWeight.Normal, 14.sp, 20.sp),
+    bodyMedium = text(FontWeight.Normal, 13.sp, 18.sp),
+    bodySmall = text(FontWeight.Normal, 11.5.sp, 16.sp),
+    labelMedium = text(FontWeight.Medium, 12.sp, 16.sp),
+    labelSmall = text(FontWeight.Medium, 10.5.sp, 14.sp, JetBrainsMonoFontFamily)
 )

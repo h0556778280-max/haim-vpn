@@ -1,9 +1,9 @@
 package com.example.settings
 
-import android.content.Intent
 import android.os.Bundle
+import com.example.settings.ui.components.CompactNavBar
+import com.example.settings.ui.components.isCompactWidth
 import android.provider.Settings
-import android.security.KeyChain
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -56,11 +56,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.settings.ipc.FirewallIpcContract
 import com.example.settings.ui.SettingsViewModel
 import com.example.settings.ui.screens.AppsScreen
 import com.example.settings.ui.screens.DashboardScreen
 import com.example.settings.ui.screens.DomainsScreen
+import com.example.settings.ui.screens.ConnectionActions
 import com.example.settings.ui.screens.LogsAndSettingsScreen
 import com.example.settings.ui.theme.NetWallTheme
 
@@ -69,14 +69,14 @@ const val ROUTE_APPS = "apps"
 const val ROUTE_DOMAINS = "domains"
 const val ROUTE_LOGS = "logs"
 
-private data class NavDestination(
+internal data class NavDestination(
     val route: String,
     val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector
 )
 
-private val NAV_DESTINATIONS = listOf(
+internal val NAV_DESTINATIONS = listOf(
     NavDestination(ROUTE_DASHBOARD, R.string.nav_dashboard, Icons.Filled.Shield, Icons.Outlined.Shield),
     NavDestination(ROUTE_APPS, R.string.nav_apps, Icons.Filled.Apps, Icons.Outlined.Apps),
     NavDestination(ROUTE_DOMAINS, R.string.nav_domains, Icons.Filled.Language, Icons.Outlined.Language),
@@ -103,6 +103,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val backupFeedback by viewModel.backupFeedback.collectAsStateWithLifecycle()
     val pendingImport by viewModel.pendingImport.collectAsStateWithLifecycle()
+    val isRefreshingSignatures by viewModel.isRefreshingSignatures.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -118,15 +119,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
         }
     }
 
-    val openVpnApp: () -> Unit = {
-        runCatching {
-            val launch = context.packageManager.getLaunchIntentForPackage(FirewallIpcContract.VPN_APP_PACKAGE)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
-            }
-        }
-    }
+    val openVpnApp: () -> Unit = { SystemIntents.openVpnApp(context) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -139,37 +132,19 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val openVpnSettings: () -> Unit = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }
-    }
-
-    val openBatterySettings: () -> Unit = {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
-
+    val openVpnSettings: () -> Unit = { SystemIntents.openVpnSettings(context) }
+    val openBatterySettings: () -> Unit = { SystemIntents.openBatterySettings(context) }
     val installCaCert: () -> Unit = {
-        viewModel.fetchCaCertForInstall { derBytes ->
-            runCatching {
-                val intent = KeyChain.createInstallIntent().apply {
-                    putExtra(KeyChain.EXTRA_CERTIFICATE, derBytes)
-                    putExtra(KeyChain.EXTRA_NAME, "NetWall Path Filter CA")
-                }
-                context.startActivity(intent)
-            }.onFailure {
-                runCatching {
-                    context.startActivity(
-                        Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
-            }
-        }
+        viewModel.fetchCaCertForInstall { der -> SystemIntents.installCaCertificate(context, der) }
+    }
+
+    val connectionActions = remember(viewModel) {
+        ConnectionActions(
+            setGlobal = viewModel::setAllowedConnections,
+            setForApp = viewModel::setAppAllowedConnections,
+            addWifi = viewModel::addWifiConnection,
+            forget = viewModel::forgetConnection
+        )
     }
 
     val navigateTo: (String) -> Unit = { route ->
@@ -189,7 +164,9 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && isCompactWidth()) {
+                    CompactNavBar(currentRoute, navigateTo)
+                } else if (!useRail) {
                     NavigationBar {
                         NAV_DESTINATIONS.forEach { dest ->
                             val selected = currentRoute == dest.route
@@ -251,7 +228,10 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onSetDefaultSystemAppAction = viewModel::setDefaultSystemAppAction,
                             onSetGlobalDomainMode = viewModel::setGlobalDomainMode,
                             onSetManualProvider = viewModel::setManualProviderOverride,
-                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection
+                            onSetAdvancedSignatureProtection = viewModel::setAdvancedSignatureProtection,
+                            isRefreshingSignatures = isRefreshingSignatures,
+                            onRefreshSignatures = viewModel::refreshSignatures,
+                            connectionActions = connectionActions
                         )
                     }
                     composable(ROUTE_APPS) {
@@ -260,6 +240,7 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             getAppIcon = viewModel::getAppIcon,
                             onSetAppDefaultAction = viewModel::setAppDefaultAction,
                             onUpdateAppRuleFields = viewModel::updateAppRuleFields,
+                            onResetAppToDefault = viewModel::resetAppToDefault,
                             onAddAppDomainRule = { pattern, listType, scope, matchMode, pkg, inc ->
                                 viewModel.addDomainRule(pattern, listType, scope, matchMode, pkg, inc)
                             },
@@ -268,7 +249,8 @@ fun SettingsRoot(viewModel: SettingsViewModel = viewModel()) {
                             onDeleteDomainRule = viewModel::deleteDomainRule,
                             onToggleShowSystemApps = viewModel::setShowSystemApps,
                             onApplyActionToAllSystemApps = viewModel::applyActionToAllSystemApps,
-                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault
+                            onResetSystemAppsToDefault = viewModel::resetSystemAppsToDefault,
+                            connectionActions = connectionActions
                         )
                     }
                     composable(ROUTE_DOMAINS) {

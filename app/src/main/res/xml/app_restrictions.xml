@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Managed configuration (app restrictions) an administrator can push with a DPC / MDM.
+  Deliberately no android:defaultValue: a console that sends defaults must not silently take over
+  a setting the administrator never chose. A key that is not sent stays under the user's control.
+-->
+<restrictions xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <restriction
+        android:key="default_new_app_action"
+        android:title="@string/mc_default_new_app_title"
+        android:description="@string/mc_default_new_app_desc"
+        android:restrictionType="choice"
+        android:entries="@array/mc_app_action_labels"
+        android:entryValues="@array/mc_app_action_values" />
+
+    <restriction
+        android:key="default_system_app_action"
+        android:title="@string/mc_default_system_app_title"
+        android:description="@string/mc_default_system_app_desc"
+        android:restrictionType="choice"
+        android:entries="@array/mc_app_action_labels"
+        android:entryValues="@array/mc_app_action_values" />
+
+    <restriction
+        android:key="global_domain_mode"
+        android:title="@string/mc_global_domain_mode_title"
+        android:description="@string/mc_global_domain_mode_desc"
+        android:restrictionType="choice"
+        android:entries="@array/mc_domain_mode_labels"
+        android:entryValues="@array/mc_domain_mode_values" />
+
+    <restriction
+        android:key="logging_enabled"
+        android:title="@string/mc_logging_title"
+        android:description="@string/mc_logging_desc"
+        android:restrictionType="bool" />
+</restrictions>

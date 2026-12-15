@@ -1,14 +1,15 @@
 package com.example.data.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.data.model.FilterProvider
 import com.example.data.model.NetworkTransport
 
-@Entity(tableName = "connection_logs")
+/** One decided connection. Indexed by time because every read is "newest first, limited". */
+@Entity(tableName = "connection_logs", indices = [Index("timestamp")])
 data class ConnectionLogEntity(
-    @PrimaryKey(autoGenerate = true)
-    val id: Long = 0L,
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val timestamp: Long = System.currentTimeMillis(),
     val uid: Int,
     val packageName: String,
